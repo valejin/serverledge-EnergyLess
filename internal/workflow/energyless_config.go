@@ -3,6 +3,7 @@ package workflow
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -64,6 +65,15 @@ type energyLessFileConfig struct {
 	// edge il numero di core arriva con l'heartbeat (TotalCPU) o da
 	// pool.cpus in locale; per il cloud non c'è questo dato.
 	CloudCores *float64 `yaml:"cloud.cores"`
+
+	// [punto 30, ricevimento del 18/11] Strategia per il vincolo globale di
+	// accuratezza: "greedy" (soglia / accChain, come l'Alg. 1) oppure
+	// "corrected" (fattore correttivo 1 - β^(γ·n) sulla catena). β e γ sono
+	// costanti di configurazione per le prove di confronto.
+	AccuracyStrategy         *string  `yaml:"accuracy.strategy"`
+	AccuracyBeta             *float64 `yaml:"accuracy.correction.beta"`
+	AccuracyBetaFromVariants *bool    `yaml:"accuracy.correction.beta.from.variants"`
+	AccuracyGamma            *float64 `yaml:"accuracy.correction.gamma"`
 }
 
 // energyLessParams sono i parametri risolti (file > chiavi principali >
@@ -80,6 +90,25 @@ type energyLessParams struct {
 	defaultInitTime    float64 // secondi, ripiego senza metrica di init (cold start)
 	tuning             energyLessTuning
 	cloudCores         float64 // core di un nodo cloud, per la potenza di un core (punto 22)
+	accuracy           energyLessAccuracyParams
+}
+
+// Strategie per il vincolo globale di accuratezza (punto 30).
+const (
+	accuracyStrategyGreedy    = "greedy"
+	accuracyStrategyCorrected = "corrected"
+
+	defaultAccuracyBeta  = 0.2 // perdita media di accuratezza delle varianti (esempio del 18/11)
+	defaultAccuracyGamma = 1.0 // il prof. indica γ tra 1/2 e 1
+)
+
+// energyLessAccuracyParams sono i parametri del fattore correttivo
+// dell'accuratezza (punto 30).
+type energyLessAccuracyParams struct {
+	strategy         string  // greedy | corrected
+	beta             float64 // β, perdita media di accuratezza delle varianti
+	betaFromVariants bool    // se true, β si calcola a ogni piano dalle varianti del workflow
+	gamma            float64 // γ, velocità con cui la correzione si riassorbe
 }
 
 // loadEnergyLessParams risolve i parametri della policy. Parte dai valori
@@ -103,6 +132,11 @@ func loadEnergyLessParams() energyLessParams {
 		defaultExecTime:    defaultFallbackTime,
 		defaultInitTime:    defaultFallbackTime,
 		cloudCores:         defaultCloudCores,
+		accuracy: energyLessAccuracyParams{
+			strategy: accuracyStrategyGreedy,
+			beta:     defaultAccuracyBeta,
+			gamma:    defaultAccuracyGamma,
+		},
 	}
 
 	path := config.GetString(config.WORKFLOW_OFFLOADING_POLICY_ENERGYLESS_CONFIG_PATH, "")
@@ -135,6 +169,24 @@ func loadEnergyLessParams() energyLessParams {
 	overrideFloat(&p.cloudCores, fc.CloudCores, "cloud.cores", positive)
 	overrideFloat(&p.defaultMinAccuracy, fc.DefaultMinAccuracy, "default.min.accuracy",
 		func(v float64) bool { return v > 0 && v <= 1 })
+
+	// [punto 30] Strategia e parametri del vincolo di accuratezza.
+	if fc.AccuracyStrategy != nil {
+		switch *fc.AccuracyStrategy {
+		case accuracyStrategyGreedy, accuracyStrategyCorrected:
+			p.accuracy.strategy = *fc.AccuracyStrategy
+		default:
+			log.Printf("EnergyLess: invalid accuracy.strategy=%q in config file (must be %q or %q), ignored",
+				*fc.AccuracyStrategy, accuracyStrategyGreedy, accuracyStrategyCorrected)
+		}
+	}
+	overrideFloat(&p.accuracy.beta, fc.AccuracyBeta, "accuracy.correction.beta",
+		func(v float64) bool { return v >= 0 && v < 1 })
+	overrideFloat(&p.accuracy.gamma, fc.AccuracyGamma, "accuracy.correction.gamma",
+		func(v float64) bool { return v >= 0.5 && v <= 1 })
+	if fc.AccuracyBetaFromVariants != nil {
+		p.accuracy.betaFromVariants = *fc.AccuracyBetaFromVariants
+	}
 
 	if fc.TuningFile != nil && *fc.TuningFile != "" {
 		if t, err := loadEnergyLessTuning(*fc.TuningFile); err != nil {
@@ -195,4 +247,10 @@ func logEnergyLessParams(p energyLessParams, path string) {
 	}
 	log.Printf("EnergyLess: parameters from %s: weights(time=%.3g energy=%.3g carbon=%.3g cost=%.3g) placementTTL=%d defaultMinAccuracy=%.3g defaultExecTime=%.3gs defaultInitTime=%.3gs cloudCores=%.3g",
 		source, p.weights.time, p.weights.energy, p.weights.carbon, p.weights.cost, p.placementTTL, p.defaultMinAccuracy, p.defaultExecTime, p.defaultInitTime, p.cloudCores)
+	beta := fmt.Sprintf("%.3g", p.accuracy.beta)
+	if p.accuracy.betaFromVariants {
+		beta = "dalle varianti"
+	}
+	log.Printf("EnergyLess: vincolo di accuratezza: strategia %s (fattore 1 - beta^(gamma*n), beta=%s, gamma=%.3g)",
+		p.accuracy.strategy, beta, p.accuracy.gamma)
 }

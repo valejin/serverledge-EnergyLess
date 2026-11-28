@@ -7,7 +7,8 @@
 # Basta un solo nodo: il bug è nella costruzione del piano, non nell'offloading.
 #
 # Cosa fa:
-#   1. registra funzioni e workflow (test-energyless-variants.sh --no-invoke);
+#   1. registra funzioni e workflow (test-energyless-variants.sh --no-invoke),
+#      a meno di --no-register;
 #   2. opzionale: N invocazioni di riscaldamento SENZA deadline, così Prometheus
 #      ha i tempi reali di esecuzione e init (tuning preliminare suggerito da
 #      Cecilia);
@@ -19,9 +20,20 @@
 #   - "il piano prevede di sforare la deadline al task ..."  (una volta per richiesta)
 #   - "piano per la richiesta ... (3 task, ...)"           (tutti i task nel piano)
 #
-# Uso: test-energyless-deadline.sh [--host H] [--port 1323]
-#                                  [--max-resp-t "8"] [--min-accuracy 0.95]
-#                                  [--warmup 0] [--workflow euler_variants_test]
+# Con due nodi, usa --no-register dalla seconda esecuzione in poi: ogni
+# create-workflow --update genera NUOVI id dei task (shortuuid), ma il vicino
+# tiene in cache la definizione vecchia per cache.expiration (60 s di default);
+# una ripresa remota entro quel tempo fallisce con "partial data not found".
+#
+# --max-resp-t accetta più deadline separate da spazi ("120 0.5 120": tre
+# richieste di fila); --repeat N ripete ogni deadline N volte. Il riepilogo
+# finale compare solo quando le richieste sono più di una: confrontalo con la
+# riga "contatori:" che il nodo scrive nel log a ogni richiesta (punto 26).
+#
+# Uso: test-energyless-deadline.sh [--host H] [--port 1323] [--no-register]
+#                                  [--max-resp-t "8"] [--repeat 1]
+#                                  [--min-accuracy 0.95] [--warmup 0]
+#                                  [--workflow euler_variants_test]
 
 set -euo pipefail
 
@@ -31,6 +43,8 @@ WORKFLOW_NAME="${SERVERLEDGE_TEST_WORKFLOW:-euler_variants_test}"
 MAX_RESP_TS="8"
 MIN_ACCURACY="0.95"
 WARMUP=0
+REGISTER=1
+REPEAT=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -40,10 +54,13 @@ while [[ $# -gt 0 ]]; do
     --min-accuracy) MIN_ACCURACY="$2"; shift 2 ;;
     --warmup) WARMUP="$2"; shift 2 ;;
     --workflow) WORKFLOW_NAME="$2"; shift 2 ;;
-    -h|--help) sed -n 2,25p "$0"; exit 0 ;;
+    --no-register) REGISTER=0; shift ;;
+    --repeat) REPEAT="$2"; shift 2 ;;
+    -h|--help) sed -n 2,40p "$0"; exit 0 ;;
     *) printf 'Argomento sconosciuto: %s\n' "$1" >&2; exit 2 ;;
   esac
 done
+[[ "$REPEAT" =~ ^[1-9][0-9]*$ ]] || { printf -- '--repeat vuole un intero >= 1\n' >&2; exit 2; }
 
 for cmd in curl python3; do
   command -v "$cmd" >/dev/null 2>&1 || { printf '%s è necessario\n' "$cmd" >&2; exit 1; }
@@ -57,7 +74,11 @@ if ! curl -fsS "${URL}/status" >/dev/null 2>&1; then
   exit 1
 fi
 
-"$HERE/test-energyless-variants.sh" --host "$HOST" --port "$PORT" --no-invoke
+if [[ "$REGISTER" -eq 1 ]]; then
+  "$HERE/test-energyless-variants.sh" --host "$HOST" --port "$PORT" --no-invoke
+else
+  printf 'Registrazione saltata (--no-register): uso le definizioni già presenti.\n'
+fi
 
 OUT="$(mktemp "${TMPDIR:-/tmp}/deadline-resp.XXXXXX")"
 trap 'rm -f "$OUT"' EXIT
@@ -78,10 +99,22 @@ if [[ "$WARMUP" -gt 0 ]]; then
   read -r -p 'Premi Invio per continuare... ' _
 fi
 
+DEADLINES=()
+for maxt in $MAX_RESP_TS; do
+  for ((k = 1; k <= REPEAT; k++)); do DEADLINES+=("$maxt"); done
+done
+
 completed=0
 failed=0
-for maxt in $MAX_RESP_TS; do
-  printf '\n=== Invocazione con MaxRespT = %s s, MinAccuracy = %s ===\n' "$maxt" "$MIN_ACCURACY"
+errors=0
+n=0
+for maxt in "${DEADLINES[@]}"; do
+  n=$((n + 1))
+  if [[ ${#DEADLINES[@]} -gt 1 ]]; then
+    printf '\n=== Invocazione %d/%d con MaxRespT = %s s, MinAccuracy = %s ===\n' "$n" "${#DEADLINES[@]}" "$maxt" "$MIN_ACCURACY"
+  else
+    printf '\n=== Invocazione con MaxRespT = %s s, MinAccuracy = %s ===\n' "$maxt" "$MIN_ACCURACY"
+  fi
   code="$(invoke "{\"MaxRespT\":${maxt},\"MinAccuracy\":${MIN_ACCURACY}}")"
   printf 'HTTP %s\n' "$code"
   result="$(python3 -I - "$OUT" "$maxt" <<'PY'
@@ -92,6 +125,9 @@ try:
     resp = json.loads(raw)
 except ValueError:
     print(raw[:500], file=sys.stderr); print("ERRORE"); sys.exit(0)
+if not isinstance(resp, dict):
+    # Risposta di errore del nodo (es. HTTP 500): il corpo è una stringa JSON.
+    print("errore dal nodo: %s" % resp, file=sys.stderr); print("ERRORE"); sys.exit(0)
 reports = resp.get("Reports") or {}
 if not reports:
     print(raw[:500], file=sys.stderr); print("ERRORE"); sys.exit(0)
@@ -110,8 +146,13 @@ PY
   case "$result" in
     COMPLETATA) completed=$((completed + 1)) ;;
     FALLITA) failed=$((failed + 1)) ;;
+    *) errors=$((errors + 1)) ;;
   esac
 done
 
-printf '\nRichieste completate entro la deadline: %d, fallite: %d\n' "$completed" "$failed"
-printf 'Nel log del nodo cerca: "prevede di sforare la deadline" e "piano per la richiesta".\n'
+if [[ ${#DEADLINES[@]} -gt 1 ]]; then
+  printf '\nRiepilogo di %d richieste: entro la deadline %d, oltre la deadline %d, in errore %d\n' \
+    "${#DEADLINES[@]}" "$completed" "$failed" "$errors"
+  printf 'Confronta con il conteggio "contatori:" nel log del nodo (ultima riga).\n'
+fi
+printf 'Nel log del nodo: "piano per la richiesta", "prevede di sforare la deadline", "contatori:".\n'

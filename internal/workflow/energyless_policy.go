@@ -385,8 +385,14 @@
 //     non ancora eseguito) resta fuori dal piano con tutto ciò che lo segue.
 //     Così il join viene pianificato solo nella ripianificazione dopo il
 //     ChoiceTask, con gli input di tutti i rami: quelli già pianificati
-//     prima arrivano dal nodo scelto allora (knownPlacement), il loro tempo
-//     non ritarda il join (già passato o in parallelo).
+//     prima arrivano dall'origine insieme alla richiesta (input "earlier").
+//     [24/11] Inizio del join in questo caso: il massimo tra la fine del ramo
+//     scelto e la fine stimata dei predecessori già pianificati ma non ancora
+//     eseguiti (per esempio un ramo parallelo ancora in corso). Ogni task
+//     pianificato ricorda la propria fine stimata in tempo assoluto (endAt,
+//     anche sul cloud, che non si prenota), convertita nel riferimento della
+//     ripianificazione. Prima si assumeva che quei rami fossero già finiti, e
+//     la stima del join poteva risultare ottimista.
 //  28. [DECISO 18/11 con il prof. Russo Russo, applicato 23/11] Tabella delle
 //     risorse prenotate. Le risorse dei vicini arrivano con nearbyMonitoring
 //     ogni registry.nearby.interval (20 s di default): richieste ravvicinate,
@@ -424,6 +430,50 @@
 //     la condivisione delle prenotazioni tra nodi di origine NON si gestisce
 //     (richiederebbe coordinamento): sviluppo futuro. Da rivedere con la
 //     prof.ssa Cardellini.
+//  29. [DECISO 25/11 con il prof. Russo Russo (opzione 4), applicato 25/11]
+//     Attesa dei segmenti remoti. Un nodo remoto risponde all'origine una
+//     volta sola, quando nel segmento ricevuto non ha più task in esecuzione
+//     né pronti (Workflow.Invoke con CanDoOffloading=false). Quindi l'output
+//     di un suo task esce dal nodo solo a fine segmento: con due rami
+//     paralleli nello stesso segmento, un ChoiceTask dopo il ramo corto
+//     aspettava la fine del ramo lungo (test euler_fork_choice_slow: stima
+//     circa 25 s, reale 30,8 s). Il motore non cambia: la policy stima
+//     l'attesa e la usa nella scelta, così evita gli offload sconvenienti.
+//     - buildPlan ricostruisce i segmenti (elSegment) come il motore: i task
+//     pronti per lo stesso nodo nello stesso istante partono insieme; un
+//     task con tutti gli input prodotti sul suo nodo continua quel segmento;
+//     ogni altro task remoto apre un nuovo segmento.
+//     - startAt (fine dei predecessori) vale per chi continua il segmento;
+//     availAt (fine dei segmenti dei predecessori remoti) per chi gira
+//     sull'origine o apre un segmento, compresi i task strutturali.
+//     - Per ogni candidato (elDataFlow.segment): waitSec = attesa prima
+//     dell'inizio; penaltySec = ritardo imposto all'uscita di altri task del
+//     segmento in cui entra. Entrambi entrano nel controllo della deadline e
+//     nello score (planTimeSec).
+//     - A piano completo retimePlan ricalcola inizi, fine e disponibilità
+//     con l'assegnamento fisso: catena stimata, endAt, availAt (usato dalla
+//     ripianificazione dopo un ChoiceTask) e prenotazioni.
+//     Limite: al primo piano i task dopo un ChoiceTask non sono ancora
+//     pianificati, quindi il costo reale del ritardo non si conosce: la
+//     penalità conta il ritardo dell'uscita come tempo perso
+//     (approssimazione prudente). L'alternativa del professore (piani per
+//     entrambi i rami del ChoiceTask, ChoiceTask eseguito in remoto senza
+//     ripianificare) è da discutere con la prof.ssa Cardellini.
+//  30. [DECISO 18/11 con il prof. Russo Russo, formula confermata 26/11,
+//     applicato 26/11] Fattore correttivo del vincolo globale di accuratezza.
+//     Il greedy (soglia del task = α_min / accChain) lascia ai primi task
+//     tutto il margine: scelgono le varianti più leggere e gli ultimi sono
+//     costretti alla funzione originale. Con accuracy.strategy=corrected la
+//     catena viene moltiplicata per 1 - β^(γ·n), cioè si simula che anche i
+//     task futuri useranno varianti:
+//     acc(task) >= α_min / (accChain · (1 - β^(γ·n)))
+//     β = perdita media di accuratezza delle varianti (costante di
+//     configurazione, o calcolata dalle varianti del workflow), γ tra 1/2 e
+//     1, n = posizione del task (1 per il primo, contando i task di un piano
+//     precedente). La correzione è forte solo sui primi task e poi tende a 1.
+//     Scelte di implementazione: fattore 1 per l'ultimo FunctionTask; con
+//     β = 0 si torna al greedy; se la soglia supera 1 resta l'originale.
+//     Default: greedy (prima fase), per confrontare le due strategie.
 package workflow
 
 import (
@@ -536,6 +586,10 @@ type EnergyLessPolicy struct {
 	// altrimenti defaultCloudCores.
 	cloudCores float64
 
+	// [punto 30] Strategia per il vincolo globale di accuratezza (greedy o
+	// con fattore correttivo 1 - β^(γ·n)) e suoi parametri.
+	accuracy energyLessAccuracyParams
+
 	// [punto 28] planMu serializza la costruzione dei piani (primo piano e
 	// ripianificazioni): come lo scheduler unico, una richiesta alla volta
 	// legge lo stato e prenota le risorse. resMu protegge la tabella delle
@@ -582,6 +636,7 @@ func (policy *EnergyLessPolicy) Init() {
 	policy.defaultInitTime = params.defaultInitTime
 	policy.tuning = params.tuning
 	policy.cloudCores = params.cloudCores
+	policy.accuracy = params.accuracy
 	policy.nodeTransferCost = params.nodeTransferCost
 	policy.cloudTransferCost = params.cloudTransferCost
 	policy.nodeStorageCost = params.nodeStorageCost
@@ -657,7 +712,56 @@ type elEstimate struct {
 	// punto 20), "speedup" (variante senza misura: tempo della base diviso
 	// SpeedUp) o "default" (default.exec.time). Mostrato nel log del piano.
 	timeSource string
+	// endAt: fine stimata del task in tempo assoluto (istante del piano +
+	// inizio stimato + completionTime), impostata da buildPlan. Serve alla
+	// ripianificazione dopo un ChoiceTask per sapere quando finirà un
+	// predecessore già pianificato e ancora in corso (punto 27).
+	endAt time.Time
+	// [punto 29] Attesa dovuta ai segmenti remoti, calcolata per ogni
+	// candidato (vedi elDataFlow.segment):
+	//   - waitSec: attesa REALE prima dell'inizio del task, oltre la fine dei
+	//     predecessori: un task che non continua il segmento dei predecessori
+	//     parte solo quando i loro output sono disponibili sull'origine, cioè a
+	//     fine del loro segmento;
+	//   - penaltySec: ritardo che il task IMPONE ad altri task del segmento in
+	//     cui entra, la cui uscita (per esempio verso un ChoiceTask) aspetta
+	//     la fine del segmento. Non allunga il task stesso: pesa solo nella
+	//     scelta (score e controllo della deadline).
+	waitSec    float64
+	penaltySec float64
+	// startSec: inizio stimato del task, in secondi dall'istante del piano
+	// (dopo il ricalcolo finale dei tempi di buildPlan); solo per il log.
+	startSec float64
+	// availAt: istante assoluto in cui l'output del task è disponibile fuori
+	// dal suo nodo: la fine del suo segmento per un task remoto, la fine del
+	// task sull'origine. Usato dalla ripianificazione dopo un ChoiceTask al
+	// posto di endAt.
+	availAt time.Time
 }
+
+// planTimeSec è il tempo che conta nella scelta della coppia (score e
+// controllo della deadline): durata del task più attesa e ritardo imposto
+// dai segmenti remoti (punto 29).
+func (e *elEstimate) planTimeSec() float64 {
+	return e.completionTime.Seconds() + e.waitSec + e.penaltySec
+}
+
+// elSegment è un segmento remoto stimato (punto 29): i task che un nodo
+// remoto esegue con un solo offload. Il motore (Workflow.Invoke sul nodo
+// remoto) risponde all'origine una volta sola, quando nel segmento non c'è più
+// niente in esecuzione né di pronto; quindi l'output di un task del segmento
+// esce dal nodo solo alla fine del segmento.
+type elSegment struct {
+	node     string   // chiave del nodo remoto
+	dispatch float64  // istante di invio dell'offload, in secondi dall'istante del piano
+	end      float64  // fine stimata del segmento (massimo delle fine dei suoi task)
+	exits    bool     // contiene un task il cui output esce dal segmento (task strutturale o task su un altro nodo)
+	tasks    []TaskId // task del segmento, in ordine di visita
+}
+
+// segmentEpsilon assorbe gli arrotondamenti nel confronto tra istanti stimati
+// (secondi) dei segmenti.
+const segmentEpsilon = 1e-3
 
 // defaultCloudCores è il numero di core di un nodo cloud quando il file della
 // policy non specifica cloud.cores (punto 22): 1 significa "potenza del nodo
@@ -875,6 +979,21 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 	// makespan è la durata stimata del workflow (percorso più lungo).
 	startAt := make(map[TaskId]float64)
 	makespan := 0.0
+	// [NUOVO 25/11, punto 29] Segmenti remoti. Il nodo remoto risponde
+	// all'origine una volta sola, a fine segmento: l'output di un suo task è
+	// disponibile per un task fuori dal segmento (un task strutturale come un
+	// ChoiceTask, un task sull'origine o su un altro nodo) solo alla fine del
+	// segmento. Quindi per ogni task si tengono due istanti:
+	//   - startAt: fine dei predecessori (inizio se il task CONTINUA il loro
+	//     segmento sullo stesso nodo);
+	//   - availAt: istante in cui tutti i suoi input sono disponibili
+	//     sull'origine (fine dei segmenti dei predecessori remoti): inizio se
+	//     il task gira sull'origine o apre un nuovo segmento.
+	// earlierAvail: disponibilità degli input "earlier" (predecessori di una
+	// pianificazione precedente ancora in corso): finché non sono pronti, il
+	// task non può entrare in un segmento già inviato.
+	availAt := make(map[TaskId]float64)
+	earlierAvail := make(map[TaskId]float64)
 
 	// [NUOVO 30/10, deciso nel ricevimento del 22/10] Soglia minima di
 	// accuratezza: l'accuratezza complessiva del workflow è il PRODOTTO delle
@@ -882,14 +1001,34 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 	// deve restare >= minAccuracy. accChain è il prodotto dei task già
 	// posizionati in QUESTA chiamata. Poiché la funzione del task ha sempre
 	// accuratezza 1.0 (vedi selectBest), richiedere accChain * acc(task) >=
-	// soglia a ogni passo basta a garantire il prodotto finale. Limite noto:
-	// la scelta resta greedy per task (come l'Alg. 1), vedi punto 8 della
-	// lista del 18/11 (fattore correttivo).
+	// soglia a ogni passo basta a garantire il prodotto finale. Limite noto
+	// del greedy: i primi task consumano tutto il margine e gli ultimi sono
+	// costretti alla funzione originale; con accuracy.strategy=corrected si
+	// applica il fattore correttivo del punto 30.
 	minAccuracy := policy.minAccuracyThreshold(r)
 	// startAccuracy: 1 al primo piano; in una ripianificazione (punto 27) il
 	// prodotto delle accuratezze già scelte, così il vincolo resta sul
 	// prodotto dell'intero workflow.
 	accChain := startAccuracy
+
+	// [NUOVO 26/11, punto 30] Fattore correttivo dell'accuratezza. n è la
+	// posizione del task tra i FunctionTask piazzati nella richiesta (1 per
+	// il primo), compresi quelli di un piano precedente (ripianificazione
+	// dopo un ChoiceTask, scartati esclusi, come in chosenAccuracy).
+	placedCount := 0
+	for tid := range knownPlacement {
+		if p.Status[tid] != Skipped {
+			placedCount++
+		}
+	}
+	accBeta := policy.accuracy.beta
+	if policy.accuracy.strategy == accuracyStrategyCorrected {
+		if policy.accuracy.betaFromVariants {
+			accBeta = workflowVariantsBeta(r.W)
+		}
+		log.Printf("EnergyLess: richiesta %s, vincolo di accuratezza con fattore correttivo: soglia %.3f, beta %.3f, gamma %.3g, task già piazzati %d, accuratezza di partenza %.3f",
+			r.Id, minAccuracy, accBeta, policy.accuracy.gamma, placedCount, accChain)
+	}
 
 	// deadlineAtRisk: il piano prevede già di sforare la deadline (punti 17 e
 	// 21), usato solo per loggarlo una volta per piano.
@@ -924,8 +1063,8 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 	//     (known): il suo output è sull'origine (il nodo che lo ha prodotto lo
 	//     ha restituito a fine segmento, perché il task non era ancora
 	//     eseguibile) e arriva insieme alla richiesta di offloading; entra tra
-	//     gli input come "earlier". Il suo tempo non ritarda il task (è già
-	//     passato o scorre in parallelo);
+	//     gli input come "earlier". Se è pianificato ma non ancora eseguito, il
+	//     task non parte prima della sua fine stimata (endAt);
 	//   - scartato da un ChoiceTask (Skipped): nessun dato;
 	//   - altrimenti è dietro un ChoiceTask non ancora eseguito: il task è
 	//     BLOCCATO e resta fuori dal piano, con tutto ciò che lo segue, fino
@@ -955,6 +1094,22 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 				bytes := taskOutputBytes(r.W, prev)
 				if est, placed := knownPlacement[prev]; placed {
 					bytes = outputBytes(est.functionName, taskFunctionName(r.W, prev))
+					// [24/11] Se non è ancora stato eseguito (per esempio un ramo
+					// parallelo ancora in corso), il task non può partire prima
+					// della sua fine stimata: endAt è in tempo assoluto, qui si
+					// converte nel riferimento di questo piano (planTime).
+					// [25/11, punto 29] Si usa la disponibilità dell'output
+					// (fine del suo segmento remoto) invece della fine del task.
+					at := est.availAt
+					if at.IsZero() {
+						at = est.endAt
+					}
+					if p.Status[prev] != Executed && !at.IsZero() {
+						rem := at.Sub(planTime).Seconds()
+						startAt[tid] = math.Max(startAt[tid], rem)
+						availAt[tid] = math.Max(availAt[tid], rem)
+						earlierAvail[tid] = math.Max(earlierAvail[tid], rem)
+					}
 				}
 				inputsOf[tid] = append(inputsOf[tid], elDataSource{loc: origin, bytes: bytes, producer: prev, item: prev, earlier: true})
 			default:
@@ -963,7 +1118,62 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 		}
 	}
 
+	// [punto 29] Inizi minimi dovuti ai predecessori di pianificazioni
+	// precedenti, per il ricalcolo finale dei tempi.
+	baseStart := make(map[TaskId]float64, len(reached))
+	for tid := range reached {
+		baseStart[tid] = startAt[tid]
+	}
+
+	// [punto 29] Segmenti remoti stimati del piano.
+	var segs []*elSegment
+	segOf := make(map[TaskId]int)         // task -> indice in segs
+	joined := make(map[TaskId]bool)       // il task continua il segmento dei predecessori
+	segByDispatch := make(map[string]int) // "nodo@istante di invio" -> indice in segs
+	dispatchKey := func(node string, at float64) string { return fmt.Sprintf("%s@%.3f", node, at) }
+	// segmentFor dice in quale segmento entrerebbe il task tid se eseguito sul
+	// candidato c: (indice del segmento o -1 se ne aprirebbe uno nuovo,
+	// continua il segmento dei predecessori, istante di invio).
+	//   - sull'origine non c'è segmento;
+	//   - se tutti i suoi input (non earlier) sono prodotti su c senza passare
+	//     dall'origine, il nodo remoto lo esegue nello stesso segmento dei
+	//     predecessori (come per la località dei dati, punto 23), purché gli
+	//     input earlier siano già disponibili quando il segmento parte;
+	//   - altrimenti l'origine lo invia quando i suoi input sono disponibili
+	//     (availAt): entra nel segmento inviato allo stesso nodo nello stesso
+	//     istante, se c'è (il motore manda in un solo offload tutti i task
+	//     pronti per lo stesso nodo, per esempio i rami di un fork).
+	segmentFor := func(tid TaskId, c elCandidate) (int, bool, float64) {
+		if c.isLocal {
+			return -1, false, availAt[tid]
+		}
+		best, nonEarlier, local := -1, 0, true
+		for _, in := range inputsOf[tid] {
+			if in.earlier {
+				continue
+			}
+			nonEarlier++
+			i, ok := segOf[in.producer]
+			if in.loc.key != c.key || in.viaOrigin || !ok {
+				local = false
+				break
+			}
+			if best < 0 || segs[i].end > segs[best].end {
+				best = i
+			}
+		}
+		if local && nonEarlier > 0 && earlierAvail[tid] <= segs[best].dispatch+segmentEpsilon {
+			return best, true, segs[best].dispatch
+		}
+		d := availAt[tid]
+		if i, ok := segByDispatch[dispatchKey(c.key, d)]; ok {
+			return i, false, d
+		}
+		return -1, false, d
+	}
+
 	visited := make(map[TaskId]bool)
+	var visitOrder []TaskId
 	for len(ready) > 0 {
 		tid := ready[0]
 		ready = ready[1:]
@@ -971,9 +1181,14 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 			continue
 		}
 		visited[tid] = true
+		visitOrder = append(visitOrder, tid)
 
 		task := r.W.Tasks[tid]
-		finish := startAt[tid]
+		// [punto 29] Un task strutturale (o un FunctionTask rimasto fuori dal
+		// piano) gira sull'origine: parte quando i suoi input sono disponibili
+		// sull'origine, cioè a fine dei segmenti remoti dei predecessori.
+		finish := availAt[tid]
+		outAvail := finish
 		// outputs: dove si troverà l'output di questo task, passato ai
 		// successori. Default (task strutturali come Start, Pass,
 		// ParallelTask, ma anche un FunctionTask rimasto fuori dal piano):
@@ -988,11 +1203,72 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 			// quell'istante (rami paralleli e altre richieste in corso).
 			taskStart := planTime.Add(time.Duration(startAt[tid] * float64(time.Second)))
 			taskCandidates := policy.candidatesAt(candidates, taskStart)
-			if est := policy.placeFunctionTask(r, tid, ft, taskCandidates, origin, inputsOf[tid], shipped, residualDeadline, startAt[tid], minAccuracy, accChain, &deadlineAtRisk); est != nil {
+			// [punto 29] Attesa e ritardo dovuti ai segmenti, per candidato.
+			exits := exitsToOrigin(r.W, tid)
+			segment := func(c elCandidate, ownSec float64) (float64, float64) {
+				idx, isJoined, d := segmentFor(tid, c)
+				wait := 0.0
+				if !isJoined {
+					wait = math.Max(0, d-startAt[tid])
+				}
+				if idx < 0 {
+					return wait, 0
+				}
+				s := segs[idx]
+				myEnd := startAt[tid] + wait + ownSec
+				penalty := 0.0
+				if exits && s.end > myEnd {
+					// l'output del task esce dal segmento, ma resta fermo
+					// finché non finiscono gli altri task del segmento
+					penalty += s.end - myEnd
+				}
+				if s.exits && myEnd > s.end {
+					// il task allunga un segmento da cui esce già un output
+					penalty += myEnd - s.end
+				}
+				return wait, penalty
+			}
+			// [punto 30] Fattore correttivo per questo task (1 con greedy).
+			accFactor := 1.0
+			if policy.accuracy.strategy == accuracyStrategyCorrected {
+				last := !functionTasksLeft(r.W, p, tid, placement, knownPlacement)
+				accFactor = accuracyCorrectionFactor(accBeta, policy.accuracy.gamma, placedCount+1, last)
+			}
+			if est := policy.placeFunctionTask(r, tid, ft, taskCandidates, origin, inputsOf[tid], shipped, segment, residualDeadline, startAt[tid], minAccuracy, accChain, accFactor, &deadlineAtRisk); est != nil {
 				placement[tid] = est
-				policy.reserve(r.Id, tid, est, taskStart)
-				finish += est.completionTime.Seconds()
+				idx, isJoined, d := segmentFor(tid, est.candidate)
+				realStart := startAt[tid] + est.waitSec
+				startTime := planTime.Add(time.Duration(realStart * float64(time.Second)))
+				est.endAt = startTime.Add(est.completionTime)
+				policy.reserve(r.Id, tid, est, startTime)
+				finish = realStart + est.completionTime.Seconds()
+				outAvail = finish
+				if !est.candidate.isLocal {
+					if idx < 0 {
+						segs = append(segs, &elSegment{node: est.candidate.key, dispatch: d})
+						idx = len(segs) - 1
+						segByDispatch[dispatchKey(est.candidate.key, d)] = idx
+					}
+					s := segs[idx]
+					s.tasks = append(s.tasks, tid)
+					s.end = math.Max(s.end, finish)
+					s.exits = s.exits || exits
+					segOf[tid] = idx
+					joined[tid] = isJoined
+					outAvail = s.end
+				}
+				if !isJoined {
+					// gli input di questo task escono dai segmenti dei loro
+					// produttori: da qui in poi chi allunga quei segmenti
+					// ritarda anche questo task
+					for _, in := range inputsOf[tid] {
+						if i, ok := segOf[in.producer]; ok && !in.earlier {
+							segs[i].exits = true
+						}
+					}
+				}
 				accChain *= est.accuracy
+				placedCount++
 				outputs = []elDataSource{{loc: est.candidate, bytes: outputBytes(est.functionName, ft.Func), producer: tid}}
 			} else {
 				outputs = []elDataSource{{loc: origin, bytes: outputBytes(ft.Func, ft.Func), viaOrigin: true, producer: tid}}
@@ -1005,10 +1281,14 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 		// Propagazione ai successori (topologica): inizio = massimo delle
 		// fine dei predecessori, input = unione degli output dei
 		// predecessori; il successore entra nella visita quando sono stati
-		// visitati tutti i suoi predecessori.
+		// visitati tutti i suoi predecessori. [punto 29] availAt usa la
+		// disponibilità dell'output (fine del segmento per un task remoto).
 		for _, s := range planSuccessors(task) {
 			if finish > startAt[s] {
 				startAt[s] = finish
+			}
+			if outAvail > availAt[s] {
+				availAt[s] = outAvail
 			}
 			for _, out := range outputs {
 				out.item = tid // il motore invia i dati indicizzati per predecessore immediato
@@ -1021,9 +1301,128 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 		}
 	}
 
+	// [punto 29] Ricalcolo dei tempi a piano completo: durante la visita un
+	// segmento può essere allungato da task posizionati dopo che i suoi output
+	// erano già stati propagati. Con l'assegnamento ormai fisso si ricalcolano
+	// inizi, fine e disponibilità di tutti i task con la regola dei segmenti:
+	// catena stimata, endAt e availAt (usati dalla ripianificazione) e le
+	// prenotazioni diventano coerenti con l'attesa reale.
+	start, end, avail, segEnd := retimePlan(r.W, visitOrder, visited, baseStart, placement, segOf, joined, len(segs))
+	makespan = 0
+	for _, tid := range visitOrder {
+		makespan = math.Max(makespan, end[tid])
+		if est, ok := placement[tid]; ok {
+			est.startSec = start[tid]
+			startTime := planTime.Add(time.Duration(start[tid] * float64(time.Second)))
+			est.endAt = startTime.Add(est.completionTime)
+			est.availAt = planTime.Add(time.Duration(avail[tid] * float64(time.Second)))
+			policy.updateReservation(r.Id, tid, startTime, est.endAt)
+		} else if _, isCond := r.W.Tasks[tid].(ConditionalTask); isCond {
+			// Il ChoiceTask gira sull'origine quando i suoi input sono
+			// disponibili: se dipende da un segmento remoto più lungo del suo
+			// predecessore, qui si vede l'attesa.
+			log.Printf("EnergyLess: richiesta %s, il ChoiceTask %s è stimato eseguibile sull'origine a %.3fs dall'inizio del piano",
+				r.Id, tid, start[tid])
+		}
+	}
+	for i, s := range segs {
+		s.end = segEnd[i]
+		s.dispatch = start[s.tasks[0]]
+		for _, t := range s.tasks {
+			s.dispatch = math.Min(s.dispatch, start[t])
+		}
+		makespan = math.Max(makespan, s.end)
+	}
+
 	logPlan(r.Id, placement, makespan, residualDeadline)
+	if len(segs) > 0 {
+		log.Printf("EnergyLess: richiesta %s, segmenti remoti del piano: %s", r.Id, segmentsSummary(segs))
+	}
 	log.Printf("EnergyLess: richiesta %s, prenotazioni attive dopo il piano: %s", r.Id, policy.reservationsSummary())
 	return placement, visited
+}
+
+// retimePlan ricalcola i tempi del piano (punto 29) con l'assegnamento fisso:
+// un task che continua il segmento dei predecessori parte alla loro fine;
+// ogni altro task parte quando i suoi input sono disponibili sull'origine
+// (fine dei segmenti remoti dei predecessori). Ritorna, in secondi
+// dall'istante del piano, inizio, fine e disponibilità dell'output di ogni
+// task visitato, e la fine di ogni segmento. La fine di un segmento dipende
+// dalla fine dei suoi task e viceversa, quindi si itera partendo da zero
+// fino a quando non cambia più (il grafo è aciclico: bastano poche passate).
+func retimePlan(w *Workflow, order []TaskId, visited map[TaskId]bool, base map[TaskId]float64, placement map[TaskId]*elEstimate, segOf map[TaskId]int, joined map[TaskId]bool, nSegs int) (start, end, avail map[TaskId]float64, segEnd []float64) {
+	segEnd = make([]float64, nSegs)
+	for iter := 0; iter <= len(order)+1; iter++ {
+		start = make(map[TaskId]float64, len(order))
+		end = make(map[TaskId]float64, len(order))
+		avail = make(map[TaskId]float64, len(order))
+		newSegEnd := make([]float64, nSegs)
+		for _, tid := range order {
+			fromEnd, fromAvail := base[tid], base[tid]
+			for _, prev := range w.GetPreviousTasks(tid) {
+				if !visited[prev] {
+					continue
+				}
+				fromEnd = math.Max(fromEnd, end[prev])
+				fromAvail = math.Max(fromAvail, avail[prev])
+			}
+			s := fromAvail
+			if joined[tid] {
+				s = fromEnd
+			}
+			e := s
+			if est, ok := placement[tid]; ok {
+				e = s + est.completionTime.Seconds()
+			}
+			start[tid], end[tid], avail[tid] = s, e, e
+			if i, ok := segOf[tid]; ok {
+				newSegEnd[i] = math.Max(newSegEnd[i], e)
+				avail[tid] = math.Max(e, segEnd[i])
+			}
+		}
+		changed := false
+		for i := range segEnd {
+			if math.Abs(newSegEnd[i]-segEnd[i]) > segmentEpsilon/10 {
+				changed = true
+			}
+		}
+		segEnd = newSegEnd
+		if !changed {
+			break
+		}
+	}
+	return start, end, avail, segEnd
+}
+
+// exitsToOrigin dice se l'output del FunctionTask tid va a un task
+// strutturale (ChoiceTask, ParallelTask, fine del workflow, ...), che gira
+// sempre sull'origine: quell'output esce dal segmento remoto (punto 29).
+func exitsToOrigin(w *Workflow, tid TaskId) bool {
+	for _, s := range planSuccessors(w.Tasks[tid]) {
+		if _, isFunc := w.Tasks[s].(*FunctionTask); !isFunc {
+			return true
+		}
+	}
+	return false
+}
+
+// segmentsSummary descrive i segmenti remoti del piano per il log (punto 29):
+// nodo (ultime 8 cifre della chiave), task, invio e fine stimati, e se un
+// output esce dal segmento.
+func segmentsSummary(segs []*elSegment) string {
+	parts := make([]string, 0, len(segs))
+	for _, s := range segs {
+		node := s.node
+		if len(node) > 8 {
+			node = node[len(node)-8:]
+		}
+		out := ""
+		if s.exits {
+			out = ", con uscita"
+		}
+		parts = append(parts, fmt.Sprintf("%s %v da %.3fs a %.3fs%s", node, s.tasks, s.dispatch, s.end, out))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // placeFunctionTask sceglie la coppia nodo-funzione/variante per un
@@ -1031,7 +1430,7 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 // residua, soglia di accuratezza e trasferimenti dati). Ritorna nil se il
 // task resta fuori dal piano (funzione non trovata o nessuna coppia
 // fattibile): in quel caso girerà sull'origine.
-func (policy *EnergyLessPolicy) placeFunctionTask(r *Request, tid TaskId, ft *FunctionTask, candidates []elCandidate, origin elCandidate, inputs []elDataSource, shipped map[string]bool, residualDeadline, start, minAccuracy, accChain float64, deadlineAtRisk *bool) *elEstimate {
+func (policy *EnergyLessPolicy) placeFunctionTask(r *Request, tid TaskId, ft *FunctionTask, candidates []elCandidate, origin elCandidate, inputs []elDataSource, shipped map[string]bool, segment func(elCandidate, float64) (float64, float64), residualDeadline, start, minAccuracy, accChain, accFactor float64, deadlineAtRisk *bool) *elEstimate {
 	f, found := function.GetFunction(ft.Func)
 	if !found {
 		log.Printf("EnergyLess: funzione %s del task %s non trovata, task lasciato fuori dal piano", ft.Func, tid)
@@ -1043,6 +1442,7 @@ func (policy *EnergyLessPolicy) placeFunctionTask(r *Request, tid TaskId, ft *Fu
 		returnToOrigin: isLastFunctionTask(r.W, ft),
 		baseFunc:       f.Name,
 		shipped:        shipped,
+		segment:        segment, // [punto 29]
 	}
 
 	// Budget residuo per QUESTO task (punto 13, esteso col punto 24): la
@@ -1055,7 +1455,16 @@ func (policy *EnergyLessPolicy) placeFunctionTask(r *Request, tid TaskId, ft *Fu
 
 	// Accuratezza minima richiesta a QUESTO task: da accChain * acc >=
 	// minAccuracy segue acc >= minAccuracy / accChain (<= 1 per invariante).
-	minTaskAccuracy := minAccuracy / accChain
+	// [punto 30] Con il fattore correttivo la catena viene moltiplicata per
+	// accFactor <= 1 (si simula che anche i task futuri useranno varianti):
+	// acc >= minAccuracy / (accChain * accFactor). La soglia sale nei primi
+	// task; se supera 1 resta solo la funzione originale (accuratezza 1.0),
+	// quindi il vincolo resta sempre soddisfacibile.
+	greedyTaskAccuracy := minAccuracy / accChain
+	minTaskAccuracy := greedyTaskAccuracy
+	if accFactor > 0 && accFactor < 1 {
+		minTaskAccuracy = minAccuracy / (accChain * accFactor)
+	}
 	best, err := policy.selectBest(f, candidates, flow, remainingDeadline, minTaskAccuracy)
 	if err != nil {
 		// [DECISO 18/11 con il prof. Russo Russo, punto 21] Nessuna coppia
@@ -1080,6 +1489,17 @@ func (policy *EnergyLessPolicy) placeFunctionTask(r *Request, tid TaskId, ft *Fu
 		// (punto 16).
 		log.Printf("EnergyLess: per il task %s scelta la variante %s al posto di %s (accuratezza task %.3f, di catena %.3f, soglia %.3f)",
 			tid, best.functionName, f.Name, best.accuracy, accChain*best.accuracy, minAccuracy)
+	}
+	if policy.accuracy.strategy == accuracyStrategyCorrected {
+		// [punto 30] Una riga per task, per confrontare con il greedy.
+		log.Printf("EnergyLess: richiesta %s, task %s: fattore correttivo %.3f, soglia del task %.3f (greedy %.3f), scelta %s con accuratezza %.3f, catena %.3f",
+			r.Id, tid, accFactor, minTaskAccuracy, greedyTaskAccuracy, best.functionName, best.accuracy, accChain*best.accuracy)
+	}
+	if best.penaltySec > segmentEpsilon {
+		// [punto 29] La coppia scelta resta conveniente nonostante il ritardo
+		// che impone al segmento: lo si rende visibile nel log.
+		log.Printf("EnergyLess: richiesta %s, il task %s su %s ritarda di %.3fs l'uscita del segmento remoto in cui entra",
+			r.Id, tid, best.candidate.key, best.penaltySec)
 	}
 	// Registra le tratte usate dalla coppia scelta: i task posizionati dopo
 	// non ne pagheranno di nuovo energia, CO2 e costo (doppio conteggio).
@@ -1130,7 +1550,16 @@ func logPlan(reqId string, placement map[TaskId]*elEstimate, chainSec float64, r
 	parts := make([]string, 0, len(ids))
 	for _, tid := range ids {
 		est := placement[tid]
-		parts = append(parts, fmt.Sprintf("%s->%s/%s %.3fs[%s] %.1fJ", tid, est.candidate.key, est.functionName, est.completionTime.Seconds(), est.timeSource, est.energyJoules))
+		part := fmt.Sprintf("%s->%s/%s %.3fs[%s] %.1fJ", tid, est.candidate.key, est.functionName, est.completionTime.Seconds(), est.timeSource, est.energyJoules)
+		// [punto 29] inizio stimato, ed eventuale attesa/ritardo dei segmenti
+		part += fmt.Sprintf(" inizio %.3fs", est.startSec)
+		if est.waitSec > segmentEpsilon {
+			part += fmt.Sprintf(" attesa %.3fs", est.waitSec)
+		}
+		if est.penaltySec > segmentEpsilon {
+			part += fmt.Sprintf(" ritardo imposto %.3fs", est.penaltySec)
+		}
+		parts = append(parts, part)
 	}
 	deadline := "nessuna"
 	if !math.IsInf(residualDeadline, 1) {
@@ -1264,6 +1693,20 @@ func (policy *EnergyLessPolicy) reserve(requestId string, tid TaskId, est *elEst
 	})
 }
 
+// updateReservation sposta l'intervallo della prenotazione del task tid della
+// richiesta requestId, dopo il ricalcolo dei tempi del piano (punto 29). Va
+// chiamata con planMu.
+func (policy *EnergyLessPolicy) updateReservation(requestId string, tid TaskId, start, end time.Time) {
+	policy.resMu.Lock()
+	defer policy.resMu.Unlock()
+	for i := range policy.reservations {
+		if policy.reservations[i].requestId == requestId && policy.reservations[i].task == tid {
+			policy.reservations[i].start = start
+			policy.reservations[i].end = end
+		}
+	}
+}
+
 // candidatesAt restituisce una copia dei candidati con memoria e CPU
 // disponibili all'istante at: stato letto meno le prenotazioni attive in
 // quell'istante (start <= at < end). Un task in catena parte quando finisce
@@ -1391,6 +1834,13 @@ var _ RequestCompletionListener = (*EnergyLessPolicy)(nil)
 // contate a parte.
 func (policy *EnergyLessPolicy) RequestCompleted(r *Request, err error) {
 	policy.cacheMu.Lock()
+	// [punto 30] Accuratezza finale del workflow (prodotto delle accuratezze
+	// dei task eseguiti), per confrontare la strategia greedy con quella con
+	// fattore correttivo.
+	finalAccuracy := -1.0
+	if entry, ok := policy.cache[r.Id]; ok && entry.placement != nil {
+		finalAccuracy = chosenAccuracy(&r.Progress, entry.placement)
+	}
 	delete(policy.cache, r.Id)
 	remaining := len(policy.cache)
 	policy.cacheMu.Unlock()
@@ -1420,8 +1870,12 @@ func (policy *EnergyLessPolicy) RequestCompleted(r *Request, err error) {
 	if completed > 0 {
 		pct = 100 * float64(within) / float64(completed)
 	}
-	log.Printf("EnergyLess: richiesta %s %s | contatori: completate %d, entro la deadline %d (%.1f%%), con errore %d | piani in cache: %d",
-		r.Id, outcome, completed, within, pct, failed, remaining)
+	accuracy := ""
+	if finalAccuracy >= 0 {
+		accuracy = fmt.Sprintf(", accuratezza finale %.3f (strategia %s)", finalAccuracy, policy.accuracy.strategy)
+	}
+	log.Printf("EnergyLess: richiesta %s %s%s | contatori: completate %d, entro la deadline %d (%.1f%%), con errore %d | piani in cache: %d",
+		r.Id, outcome, accuracy, completed, within, pct, failed, remaining)
 }
 
 // Stats restituisce i contatori delle richieste dall'avvio del nodo (punto
@@ -1474,6 +1928,72 @@ func chosenAccuracy(p *Progress, placement map[TaskId]*elEstimate) float64 {
 		}
 	}
 	return acc
+}
+
+// accuracyCorrectionFactor è il fattore correttivo del vincolo di accuratezza
+// (punto 30, formula del prof. Russo Russo): 1 - β^(γ·n), con n posizione del
+// task (1 per il primo). Al primo task con β = 0,2 e γ = 1 vale 0,8, al
+// secondo 0,96, poi tende rapidamente a 1. Vale 1 per l'ultimo FunctionTask
+// (nessun task futuro per cui tenere margine) e se β = 0 (nessuna variante:
+// si torna al greedy).
+func accuracyCorrectionFactor(beta, gamma float64, n int, last bool) float64 {
+	if last || beta <= 0 || n < 1 {
+		return 1
+	}
+	return 1 - math.Pow(beta, gamma*float64(n))
+}
+
+// functionTasksLeft dice se, oltre a tid, restano FunctionTask del workflow
+// ancora da piazzare (né nel piano né eseguiti né scartati da un ChoiceTask).
+// Prima di un ChoiceTask contano i task di tutti i rami (scelta prudente).
+func functionTasksLeft(w *Workflow, p *Progress, tid TaskId, placement, known map[TaskId]*elEstimate) bool {
+	for id, task := range w.Tasks {
+		if id == tid {
+			continue
+		}
+		if _, isFunc := task.(*FunctionTask); !isFunc {
+			continue
+		}
+		if _, ok := placement[id]; ok {
+			continue
+		}
+		if _, ok := known[id]; ok {
+			continue
+		}
+		if st := p.Status[id]; st == Executed || st == Skipped {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// workflowVariantsBeta calcola β dalle varianti (punto 30, opzione
+// accuracy.correction.beta.from.variants): media di (1 - Utility) sulle
+// varianti delle funzioni dei FunctionTask del workflow, contando ogni
+// funzione una volta. 0 se nessuna funzione ha varianti.
+func workflowVariantsBeta(w *Workflow) float64 {
+	seen := make(map[string]bool)
+	sum, count := 0.0, 0
+	for _, task := range w.Tasks {
+		ft, isFunc := task.(*FunctionTask)
+		if !isFunc || seen[ft.Func] {
+			continue
+		}
+		seen[ft.Func] = true
+		f, found := function.GetFunction(ft.Func)
+		if !found {
+			continue
+		}
+		for _, v := range validVariants(f) {
+			sum += 1 - v.Utility
+			count++
+		}
+	}
+	if count == 0 {
+		return 0
+	}
+	return sum / float64(count)
 }
 
 // mergePlans aggiunge al piano esistente i task di una ripianificazione,
@@ -1774,7 +2294,7 @@ func (policy *EnergyLessPolicy) selectWithWeights(weights energyLessWeights, f *
 	var maxTime, maxEnergy, maxCarbon, maxCost float64
 	accumulate := func(e *elEstimate) {
 		estimates = append(estimates, *e)
-		maxTime = maxFloat(maxTime, e.completionTime.Seconds())
+		maxTime = maxFloat(maxTime, e.planTimeSec()) // [punto 29] attesa dei segmenti compresa
 		maxEnergy = maxFloat(maxEnergy, e.energyJoules)
 		maxCarbon = maxFloat(maxCarbon, e.carbonGrams)
 		maxCost = maxFloat(maxCost, e.cost)
@@ -1826,7 +2346,7 @@ func (policy *EnergyLessPolicy) selectWithWeights(weights energyLessWeights, f *
 	var best *elEstimate
 	for i := range estimates {
 		e := &estimates[i]
-		e.objective = weights.time*safeDiv(e.completionTime.Seconds(), maxTime) +
+		e.objective = weights.time*safeDiv(e.planTimeSec(), maxTime) +
 			weights.energy*safeDiv(e.energyJoules, maxEnergy) +
 			weights.carbon*safeDiv(e.carbonGrams, maxCarbon) +
 			weights.cost*safeDiv(e.cost, maxCost)
@@ -1909,7 +2429,18 @@ func (policy *EnergyLessPolicy) estimateOnCandidate(rm metrics.RetrievedMetrics,
 	}
 	completion += time.Duration(tr.seconds * float64(time.Second))
 
-	if !math.IsInf(residualDeadline, 1) && completion.Seconds() > residualDeadline {
+	// [NUOVO 25/11, punto 29 — opzione 4 confermata dal prof. Russo Russo]
+	// Attesa dovuta ai segmenti remoti: il task può dover aspettare la fine
+	// del segmento dei predecessori (waitSec) o ritardare l'uscita di altri
+	// task del segmento in cui entra (penaltySec). Entrambi contano nel
+	// controllo della deadline e nello score (planTimeSec), così la policy
+	// vede che quell'offload è sconveniente.
+	var waitSec, penaltySec float64
+	if flow.segment != nil {
+		waitSec, penaltySec = flow.segment(c, completion.Seconds())
+	}
+
+	if !math.IsInf(residualDeadline, 1) && completion.Seconds()+waitSec+penaltySec > residualDeadline {
 		return execTime, nil, false // vincolo di deadline, Eq. 5
 	}
 
@@ -1947,6 +2478,8 @@ func (policy *EnergyLessPolicy) estimateOnCandidate(rm metrics.RetrievedMetrics,
 		carbonGrams:    carbonG,
 		cost:           cost,
 		timeSource:     timeSource,
+		waitSec:        waitSec,
+		penaltySec:     penaltySec,
 	}, true
 }
 
@@ -2053,6 +2586,11 @@ type elDataFlow struct {
 	// prima nello stesso piano; letta durante la stima, aggiornata da
 	// buildPlan dopo ogni scelta (doppio conteggio, 21/11).
 	shipped map[string]bool
+	// [punto 29] segment, se non nil, ritorna per il candidato c l'attesa
+	// prima dell'inizio del task e il ritardo imposto agli altri task del
+	// segmento remoto in cui il task entrerebbe; ownSec è la durata del task
+	// su c (trasferimenti compresi). Impostata da buildPlan.
+	segment func(c elCandidate, ownSec float64) (waitSec, penaltySec float64)
 }
 
 // elTransfer è la stima dei trasferimenti di un task su un candidato.

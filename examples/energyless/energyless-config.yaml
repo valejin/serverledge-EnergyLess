@@ -61,3 +61,22 @@ cloud.cores: 1
 # edge e il cloud, default 40 Mbps), come nella RemoteOffloadingPolicy.
 node2datastore.transfer.cost: 0.0
 cloud2datastore.transfer.cost: 0.0
+
+# Vincolo globale di accuratezza (prodotto delle accuratezze dei task >=
+# soglia). Due strategie, per il confronto della tesi (ricevimento del 18/11):
+#   greedy    - soglia del task = soglia / accuratezza già accumulata (come
+#               l'Alg. 1): i primi task consumano tutto il margine.
+#   corrected - l'accuratezza accumulata viene moltiplicata per il fattore
+#               1 - beta^(gamma*n), n = posizione del task (1 per il primo):
+#               i primi task sono più prudenti, poi il fattore torna a 1.
+# Default greedy.
+accuracy.strategy: greedy
+# beta: perdita media di accuratezza delle varianti (varianti all'80% ->
+# 0.2). Valore in [0, 1); 0 = nessuna correzione. Default 0.2.
+accuracy.correction.beta: 0.2
+# true: beta calcolato a ogni piano come media di (1 - Utility) delle varianti
+# delle funzioni del workflow (ignora il valore qui sopra). Default false.
+accuracy.correction.beta.from.variants: false
+# gamma: velocità con cui la correzione si riassorbe, tra 0.5 e 1 (più è
+# piccolo, più i primi task sono prudenti). Default 1.
+accuracy.correction.gamma: 1.0

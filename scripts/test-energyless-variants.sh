@@ -6,6 +6,10 @@
 #      necessaria per usarle in un workflow);
 #   2. registra un workflow a catena di 3 task euler_standard
 #      (nome: euler_variants_test, definizione incorporata in questo file);
+#      registra anche euler_big (600 MB) e i workflow di esempio di
+#      examples/energyless/ (euler_mixed, euler_forkjoin, euler_choice,
+#      euler_fork_choice, euler_fork_choice_slow), così tutti i test partono
+#      dalle stesse definizioni;
 #   3. invoca il workflow una volta per ogni soglia di accuratezza
 #      (QoS.MinAccuracy) e stampa la risposta.
 #
@@ -36,6 +40,16 @@ WORKFLOW_NAME="${SERVERLEDGE_TEST_WORKFLOW:-euler_variants_test}"
 THRESHOLDS="${SERVERLEDGE_TEST_THRESHOLDS:-0.95 0.80 0.64 0.50}"
 UTILITY="${SERVERLEDGE_TEST_UTILITY:-0.8}"
 SPEEDUP="${SERVERLEDGE_TEST_SPEEDUP:-2.0}"
+# Seconda variante euler_medium (punto 30, fattore correttivo
+# dell'accuratezza): con due varianti di accuratezza diversa il greedy e la
+# strategia corretta scelgono in modo diverso lungo la catena.
+MEDIUM_UTILITY="${SERVERLEDGE_TEST_MEDIUM_UTILITY:-0.9}"
+MEDIUM_SPEEDUP="${SERVERLEDGE_TEST_MEDIUM_SPEEDUP:-1.4}"
+# CPUDemand di tutte le funzioni: 1 core, coerente con il modello energetico
+# di EnergyLess (ogni funzione usa 1 core, punto 22). Serverledge conta la CPU
+# dei container e la tabella delle prenotazioni (punto 28) con questo valore;
+# con 0 (default del CLI) il vincolo di CPU non scatterebbe mai.
+CPU="${SERVERLEDGE_TEST_CPU:-1.0}"
 BUILD_IMAGES=false
 INVOKE=true
 
@@ -43,12 +57,16 @@ usage() {
   cat <<EOF
 Usage: $0 [--host HOST] [--port PORT] [--cli PATH] [--build-images] [--no-invoke]
           [--thresholds "0.95 0.80 0.64 0.50"] [--utility 0.8] [--speedup 2.0]
+          [--cpu 1.0] [--medium-utility 0.9] [--medium-speedup 1.4]
 
   --build-images   builda prima l'immagine my_python310
   --no-invoke      registra funzioni e workflow ma non lo invoca
   --thresholds     soglie MinAccuracy da provare, separate da spazio
   --utility        Utility dichiarata per euler_light (default 0.8)
   --speedup        SpeedUp dichiarato per euler_light (default 2.0)
+  --cpu            CPUDemand di tutte le funzioni, in core (default 1.0)
+  --medium-utility Utility dichiarata per euler_medium (default 0.9)
+  --medium-speedup SpeedUp dichiarato per euler_medium (default 1.4)
 EOF
 }
 
@@ -60,6 +78,9 @@ while [[ $# -gt 0 ]]; do
     --thresholds) THRESHOLDS="$2"; shift 2 ;;
     --utility) UTILITY="$2"; shift 2 ;;
     --speedup) SPEEDUP="$2"; shift 2 ;;
+    --cpu) CPU="$2"; shift 2 ;;
+    --medium-utility) MEDIUM_UTILITY="$2"; shift 2 ;;
+    --medium-speedup) MEDIUM_SPEEDUP="$2"; shift 2 ;;
     --build-images) BUILD_IMAGES=true; shift ;;
     --no-invoke) INVOKE=false; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -110,6 +131,7 @@ fi
 run "$CLI" --host "$HOST" --port "$PORT" create --update \
   -f euler_standard \
   --memory 100 \
+  --cpu "$CPU" \
   --src examples/function_variant/euler_standard.py \
   --runtime my_python310 \
   --handler "euler_standard.handler" \
@@ -119,6 +141,7 @@ run "$CLI" --host "$HOST" --port "$PORT" create --update \
   -f euler_standard \
   --variant euler_light \
   --memory 100 \
+  --cpu "$CPU" \
   --src examples/function_variant/euler_light.py \
   --runtime my_python310 \
   --handler "euler_light.handler" \
@@ -126,10 +149,44 @@ run "$CLI" --host "$HOST" --port "$PORT" create --update \
   --utility "$UTILITY" \
   --output "result:Text"
 
+# euler_medium: seconda variante di euler_standard, con passo intermedio
+# (h = 0.000014, circa 1/1.4 dei passi di euler_standard): accuratezza e
+# speedup intermedi tra euler_standard ed euler_light.
+run "$CLI" --host "$HOST" --port "$PORT" create --update \
+  -f euler_standard \
+  --variant euler_medium \
+  --memory 100 \
+  --cpu "$CPU" \
+  --src examples/function_variant/euler_medium.py \
+  --runtime my_python310 \
+  --handler "euler_medium.handler" \
+  --speedup "$MEDIUM_SPEEDUP" \
+  --utility "$MEDIUM_UTILITY" \
+  --output "result:Text"
+
+# euler_big: stesso codice di euler_standard ma 600 MB, per i test sul vincolo
+# di memoria (workflow misto, fork-join, tabella delle prenotazioni).
+run "$CLI" --host "$HOST" --port "$PORT" create --update \
+  -f euler_big \
+  --memory 600 \
+  --cpu "$CPU" \
+  --src examples/function_variant/euler_standard.py \
+  --runtime my_python310 \
+  --handler "euler_standard.handler" \
+  --output "result:Text"
+
 # --- 2. Workflow
 run "$CLI" --host "$HOST" --port "$PORT" create-workflow --update \
   -s "$WORKFLOW_JSON" \
   -f "$WORKFLOW_NAME"
+
+# Workflow di esempio di examples/energyless/ (registrati se il file c'è)
+for pair in mixed:euler_mixed forkjoin:euler_forkjoin choice:euler_choice fork-choice:euler_fork_choice fork-choice-slow:euler_fork_choice_slow; do
+  src="examples/energyless/workflow-euler-${pair%%:*}.json"
+  if [[ -f "$src" ]]; then
+    run "$CLI" --host "$HOST" --port "$PORT" create-workflow --update -s "$src" -f "${pair##*:}"
+  fi
+done
 
 # --- 3. Invocazioni, una per soglia
 if [[ "$INVOKE" == true ]]; then
