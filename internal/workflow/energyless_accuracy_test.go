@@ -108,3 +108,13 @@ func TestFunctionTasksLeft(t *testing.T) {
 		t.Error("dopo T2 resta T3")
 	}
 }
+
+// Punto 31: una funzione occupa almeno 1 core per il controllo di capacità e
+// le prenotazioni, anche se registrata senza --cpu (CPUDemand = 0).
+func TestTaskCPUDemand(t *testing.T) {
+	for _, c := range []struct{ demand, want float64 }{{0, 1}, {0.5, 1}, {1, 1}, {2, 2}} {
+		if got := taskCPUDemand(&function.Function{CPUDemand: c.demand}); got != c.want {
+			t.Errorf("taskCPUDemand(CPUDemand=%v) = %v, atteso %v", c.demand, got, c.want)
+		}
+	}
+}

@@ -7,9 +7,13 @@ CLI="${SERVERLEDGE_CLI:-bin/serverledge-cli}"
 BUILD_IMAGES=false
 PUSH_IMAGES=false
 UPDATE_FLAG="${SERVERLEDGE_UPDATE_FLAG:---update}"
+# CPUDemand di ogni funzione, in core. Default 1: EnergyLessPolicy assume 1 core
+# per funzione (modello energetico) e il nodo conta le CPU occupate con questo
+# valore (internal/node/pool.go); con 0 la CPU disponibile non scenderebbe mai.
+CPU="${SERVERLEDGE_CPU:-1.0}"
 
 usage() {
-  printf 'Usage: %s [--host HOST] [--port PORT] [--cli PATH] [--build-images] [--push-images] [--no-update]\n' "$0"
+  printf 'Usage: %s [--host HOST] [--port PORT] [--cli PATH] [--cpu 1.0] [--build-images] [--push-images] [--no-update]\n' "$0"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -24,6 +28,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --cli)
       CLI="$2"
+      shift 2
+      ;;
+    --cpu)
+      CPU="$2"
       shift 2
       ;;
     --build-images)
@@ -74,7 +82,7 @@ build_image() {
 }
 
 create_function() {
-  run "$CLI" --host "$HOST" --port "$PORT" create "$@"
+  run "$CLI" --host "$HOST" --port "$PORT" create --cpu "$CPU" "$@"
 }
 
 if [[ "$BUILD_IMAGES" == true ]]; then

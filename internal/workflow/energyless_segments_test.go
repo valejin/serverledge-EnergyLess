@@ -106,3 +106,174 @@ func TestExitsToOrigin(t *testing.T) {
 		}
 	}
 }
+
+// Punto 32: il task prima di un ChoiceTask (anche attraverso un Pass) deve
+// riportare l'output all'origine; un task prima di un altro FunctionTask o di
+// un fork no.
+func TestFeedsChoiceTask(t *testing.T) {
+	f := &function.Function{Name: "f"}
+	branch, err := NewBuilder().AddFunctionTaskWithId(f, "Y").Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := NewBuilder().AddFunctionTaskWithId(f, "X0").AddFunctionTaskWithId(f, "X").AddPassNodeWithId("", "P").
+		AddChoiceNode(NewConstCondition(true), NewConstCondition(false)).
+		NextBranch(branch, nil).EndNextBranch().EndChoiceAndBuild()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[TaskId]bool{"X0": false, "X": true, "Y": false}
+	for tid, want := range cases {
+		ft, ok := w.Tasks[tid].(*FunctionTask)
+		if !ok {
+			t.Fatalf("task %s non trovato", tid)
+		}
+		if got := feedsChoiceTask(w, ft); got != want {
+			t.Errorf("feedsChoiceTask(%s) = %v, atteso %v", tid, got, want)
+		}
+	}
+	// nel workflow con fork il task prima del ParallelTask non riporta da sé
+	wf, _, _ := segmentsTestWorkflow(t)
+	if feedsChoiceTask(wf, wf.Tasks["Euler1"].(*FunctionTask)) {
+		t.Error("Euler1 precede un fork, non un ChoiceTask")
+	}
+}
+
+// planOrderForTest riproduce la visita di buildPlan (punto 33): un task entra
+// nella coda per rank quando tutti i suoi predecessori sono stati estratti.
+func planOrderForTest(w *Workflow, own map[TaskId]float64) []TaskId {
+	pending := map[TaskId]int{}
+	for _, task := range w.Tasks {
+		for _, s := range planSuccessors(task) {
+			pending[s]++
+		}
+	}
+	// rank di tutti i task raggiungibili, calcolati all'inizio (righe 6-12)
+	reached := map[TaskId]bool{}
+	toVisit := []TaskId{w.Start.Id}
+	for len(toVisit) > 0 {
+		t := toVisit[0]
+		toVisit = toVisit[1:]
+		if reached[t] {
+			continue
+		}
+		reached[t] = true
+		toVisit = append(toVisit, planSuccessors(w.Tasks[t])...)
+	}
+	rank := computePlanRanks(w, reached, func(tid TaskId) float64 { return own[tid] }, nil)
+	q := newRankQueue(rank)
+	q.push(w.Start.Id)
+	var order []TaskId
+	for q.len() > 0 {
+		tid := q.pop()
+		if _, isFunc := w.Tasks[tid].(*FunctionTask); isFunc {
+			order = append(order, tid)
+		}
+		for _, s := range planSuccessors(w.Tasks[tid]) {
+			if pending[s]--; pending[s] == 0 {
+				q.push(s)
+			}
+		}
+	}
+	return order
+}
+
+func sameOrder(a, b []TaskId) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Il ramo con rank più alto si pianifica per primo, anche se in GetBranches()
+// viene dopo; l'ordine topologico resta rispettato (il Join per ultimo).
+func TestRankQueueOrder(t *testing.T) {
+	w, _, _ := segmentsTestWorkflow(t)
+	// rami: RamoX (primo in GetBranches) e RamoW1; RamoW1 più lungo
+	own := map[TaskId]float64{"Euler1": 5, "RamoX": 5, "RamoY": 5, "RamoW1": 6, "RamoW2": 4.5, "RamoW3": 5.4, "Join": 4.5}
+	got := planOrderForTest(w, own)
+	want := []TaskId{"Euler1", "RamoW1", "RamoW2", "RamoW3", "RamoX", "RamoY", "Join"}
+	if !sameOrder(got, want) {
+		t.Errorf("ordine %v, atteso %v", got, want)
+	}
+	// a pari rank vale l'ordine di ingresso (quello di GetBranches)
+	own["RamoW1"] = 5
+	got = planOrderForTest(w, own)
+	if got[1] != "RamoX" {
+		t.Errorf("a pari rank il primo ramo deve essere RamoX, ordine %v", got)
+	}
+	// il Join è sempre l'ultimo: dipende da entrambi i rami
+	if got[len(got)-1] != "Join" {
+		t.Errorf("il Join deve essere pianificato per ultimo, ordine %v", got)
+	}
+}
+
+// Punto 33: i rank si calcolano per tutti i task raggiungibili; un task
+// strutturale passa il rank dei predecessori, il Join prende il massimo dei
+// rami, e un predecessore di un piano precedente contribuisce con il suo rank.
+func TestComputePlanRanks(t *testing.T) {
+	w, _, _ := segmentsTestWorkflow(t)
+	reached := map[TaskId]bool{}
+	for tid := range w.Tasks {
+		reached[tid] = true
+	}
+	own := map[TaskId]float64{"Euler1": 5, "RamoX": 5, "RamoY": 5, "RamoW1": 6, "RamoW2": 4.5, "RamoW3": 5.4, "Join": 4.5}
+	rank := computePlanRanks(w, reached, func(tid TaskId) float64 { return own[tid] }, nil)
+	checks := map[TaskId]float64{
+		"Euler1": 5,
+		"RamoX":  10,   // 5 + Euler1 (attraverso il Fork)
+		"Scelta": 10,   // strutturale: passa il rank di RamoX
+		"RamoY":  15,   // 5 + Scelta
+		"RamoW3": 20.9, // 5 + 6 + 4.5 + 5.4
+		"Join":   25.4, // 4.5 + max(RamoY 15, RamoW3 20.9)
+	}
+	for tid, want := range checks {
+		if !near(rank[tid], want) {
+			t.Errorf("rank(%s) = %.2f, atteso %.2f", tid, rank[tid], want)
+		}
+	}
+	// ripianificazione: RamoY raggiunto da solo, il suo predecessore (Scelta)
+	// è di un piano precedente con rank 10
+	only := map[TaskId]bool{"RamoY": true}
+	r2 := computePlanRanks(w, only, func(tid TaskId) float64 { return own[tid] }, func(TaskId) float64 { return 10 })
+	if !near(r2["RamoY"], 15) {
+		t.Errorf("rank di RamoY in ripianificazione = %.2f, atteso 15", r2["RamoY"])
+	}
+}
+
+// Punto 34: la capacità si controlla sull'intero intervallo del task, non solo
+// all'istante di inizio.
+func TestReservationPeak(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	at := func(s float64) time.Time { return t0.Add(time.Duration(s * float64(time.Second))) }
+	res := []elReservation{
+		{node: "B", start: at(10), end: at(20), memMB: 100, cpu: 1},
+		{node: "B", start: at(15), end: at(25), memMB: 100, cpu: 1},
+		{node: "A", start: at(0), end: at(30), memMB: 600, cpu: 1}, // altro nodo: non conta
+	}
+	cases := []struct {
+		from, to float64
+		cpu      float64
+		why      string
+	}{
+		{5, 15, 1, "la prenotazione che inizia a 10 cade dentro l'intervallo (all'inizio, a 5, B era libero)"},
+		{12, 18, 2, "a 15 le due prenotazioni si sovrappongono"},
+		{20, 25, 1, "a 20 la prima è finita"},
+		{0, 10, 0, "intervalli semiaperti: un task che finisce a 10 non vede la prenotazione che inizia a 10"},
+		{25, 30, 0, "entrambe finite"},
+	}
+	for _, c := range cases {
+		_, cpu := reservationPeak(res, "B", at(c.from), at(c.to))
+		if !near(cpu, c.cpu) {
+			t.Errorf("[%v, %v): CPU prenotata %.0f, attesa %.0f (%s)", c.from, c.to, cpu, c.cpu, c.why)
+		}
+	}
+	if mem, _ := reservationPeak(res, "B", at(12), at(18)); !near(mem, 200) {
+		t.Errorf("[12, 18): memoria prenotata %.0f MB, attesa 200", mem)
+	}
+}

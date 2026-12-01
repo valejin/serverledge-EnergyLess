@@ -474,6 +474,61 @@
 //     Scelte di implementazione: fattore 1 per l'ultimo FunctionTask; con
 //     β = 0 si torna al greedy; se la soglia supera 1 resta l'originale.
 //     Default: greedy (prima fase), per confrontare le due strategie.
+//  31. [30/11, trovato da Valentina] CPUDemand e "1 core per funzione".
+//     Il modello energetico (punto 22) assume 1 core per funzione, ma il
+//     controllo di capacità (ρ_i, estimateOnCandidate) e le prenotazioni
+//     (reserve) usavano fn.CPUDemand, che vale 0 per le funzioni create senza
+//     --cpu: ρ_i non veniva mai controllato e le prenotazioni non toglievano
+//     CPU. Ora entrambi usano taskCPUDemand = max(CPUDemand, 1). Resta un
+//     limite fuori dalla policy: il nodo conta le CPU occupate con CPUDemand
+//     (internal/node/pool.go), quindi con CPUDemand = 0 la CPU disponibile
+//     inviata con l'heartbeat non scende mai. Per questo gli script creano
+//     le funzioni con --cpu 1 (create-function-variants.sh,
+//     test-energyless-variants.sh, compare-energyless-accuracy.sh).
+//  32. [30/11, trovato da Valentina] Ritorno all'origine prima di un
+//     ChoiceTask. Se un task remoto precede un ChoiceTask, il suo output deve
+//     tornare all'origine (dove gira il ChoiceTask), ma la tratta non entrava
+//     mai nella stima: isLastFunctionTask risponde false e, alla
+//     ripianificazione, l'input del ramo scelto risulta già sull'origine.
+//     Era una sottostima, piccola con output leggeri. Ora feedsChoiceTask
+//     attiva il ritorno (returnToOrigin) anche in questo caso, con la chiave
+//     "back|task|nodo" usata dai consumatori, così l'energia del ritorno si
+//     conta una volta sola. Il tempo del ritorno entra nella durata del task
+//     (approssimazione: in realtà il ritorno avviene a fine segmento, dopo
+//     l'attesa stimata dal punto 29).
+//  33. [30/11, trovato da Valentina] Ordine di pianificazione per rank (righe
+//     6-13 dell'Alg. 1). Prima il rank (tempo medio stimato sui candidati)
+//     ordinava solo i task pronti all'inizio, e mancava la parte "+ max rank
+//     dei predecessori" della riga 11; i successori entravano in coda in
+//     ordine di arrivo, quindi i rami di un fork si pianificavano nell'ordine
+//     di GetBranches(). Con le prenotazioni (punto 28) l'ordine conta: il
+//     primo ramo pianificato si prende il nodo migliore. Ora buildPlan usa una
+//     coda ordinata per rank (r_f = tempo medio + max rank dei predecessori),
+//     estraendo sempre il task pronto con rank più alto: un task entra in
+//     coda solo dopo tutti i suoi predecessori, quindi l'ordine topologico
+//     resta rispettato. Il log riporta l'ordine di pianificazione con i rank.
+//     [01/12, indicazione del prof. Russo Russo: "calcolare il rank per tutti
+//     come fa il paper"] I rank di tutti i task raggiungibili si calcolano
+//     all'inizio del piano (computePlanRanks, righe 6-12) e si scrivono nel
+//     log; la coda dei pronti li usa per l'ordine (riga 13). Le decisioni non
+//     cambiano rispetto al calcolo incrementale, ma i rank si salvano nel
+//     piano (elEstimate.rank): in una ripianificazione dopo un ChoiceTask il
+//     ramo scelto riceve il "+ max rank dei predecessori" dal piano
+//     precedente, invece di 0.
+//     Nota: questo rank cresce lungo il cammino già percorso (come nel
+//     paper); non misura il lavoro che resta dopo il task, come il b-rank di
+//     HEFT/MOHEFT.
+//  34. [01/12, trovato da Valentina] Prenotazioni sull'intero intervallo del
+//     task. candidatesAt (punto 28) toglieva dalla capacità di un candidato
+//     solo le prenotazioni attive all'istante di INIZIO del task: una
+//     prenotazione che comincia mentre il task è in esecuzione (per esempio
+//     un ramo parallelo che parte poco dopo, o un'altra richiesta) non veniva
+//     vista, e due task potevano finire sullo stesso core. Ora il controllo di
+//     capacità si fa in estimateOnCandidate sull'intervallo [inizio, fine) del
+//     task su quel candidato (fine dei predecessori più l'attesa dei
+//     segmenti, più la durata stimata, diversa per candidato e variante),
+//     sottraendo il PICCO delle prenotazioni in quell'intervallo
+//     (reservationPeak). candidatesAt è stata tolta.
 package workflow
 
 import (
@@ -737,6 +792,10 @@ type elEstimate struct {
 	// task sull'origine. Usato dalla ripianificazione dopo un ChoiceTask al
 	// posto di endAt.
 	availAt time.Time
+	// rank: rank del task nel piano (punto 33, righe 9-11 dell'Alg. 1). Serve
+	// a una ripianificazione dopo un ChoiceTask, per il termine "max rank dei
+	// predecessori" dei task del ramo scelto.
+	rank float64
 }
 
 // planTimeSec è il tempo che conta nella scelta della coppia (score e
@@ -938,13 +997,9 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 	// a questo, le prenotazioni (punto 28) sono in tempo assoluto.
 	planTime := time.Now()
 
-	// Ranking dei task pronti (righe 6-12, Alg. 1): r_f = tempo medio
-	// stimato sulle istanze candidate. Dà l'ordine con cui si visitano i
-	// task pronti nello stesso istante (per esempio i rami di un fork).
-	// NOTA: non propaga ancora il rank dei predecessori (riga 11).
 	// startTasks: al primo piano i task pronti; dopo un ChoiceTask (punto
 	// 27) solo i task pronti mai visitati (il ramo scelto).
-	ready := policy.rankReadyTasks(r, startTasks, candidates)
+	ready := append([]TaskId(nil), startTasks...)
 
 	// [NUOVO 21/11, punto 24] Visita in ordine topologico del grafo da
 	// pianificare: si seguono GetNext() dei task unari e GetBranches() dei
@@ -968,6 +1023,53 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 			pending[s]++
 			toVisit = append(toVisit, s)
 		}
+	}
+
+	// [NUOVO 30/11, punto 33, rivisto 01/12 come indicato dal prof. Russo
+	// Russo] Ranking di TUTTE le funzioni, come nelle righe 6-12 dell'Alg. 1,
+	// calcolato all'inizio del piano su tutti i task raggiungibili (reached):
+	//   r_f = tempo medio stimato sulle istanze candidate          (riga 9)
+	//       + max rank dei predecessori, se f ha dipendenze          (riga 11)
+	// Poi si pianifica per rank decrescente (riga 13), rispettando le
+	// dipendenze: un task entra nella coda dei pronti solo quando tutti i suoi
+	// predecessori sono stati pianificati, perché la sua stima ne usa la fine
+	// e la posizione dei dati (riga 8 dell'Alg. 2). Un ordinamento puro per
+	// rank non si può usare: con la riga 11 un successore ha sempre rank
+	// maggiore dei predecessori e verrebbe prima di loro.
+	// Un task strutturale ha tempo 0 e passa il rank dei predecessori. I
+	// predecessori già pianificati in un piano precedente (ripianificazione
+	// dopo un ChoiceTask) contribuiscono con il rank salvato nel loro piano
+	// (elEstimate.rank); i task strutturali di quel piano con il rank dei
+	// loro predecessori. A pari rank vale l'ordine di ingresso nella coda.
+	ownTime := func(tid TaskId) float64 {
+		if ft, ok := r.W.Tasks[tid].(*FunctionTask); ok {
+			return policy.avgEstimatedExecTime(ft.Func, candidates)
+		}
+		return 0
+	}
+	knownMemo := make(map[TaskId]float64)
+	var knownRank func(TaskId) float64
+	knownRank = func(tid TaskId) float64 {
+		if v, ok := knownMemo[tid]; ok {
+			return v
+		}
+		knownMemo[tid] = 0 // protezione da cicli
+		v := 0.0
+		if est, ok := knownPlacement[tid]; ok {
+			v = est.rank
+		} else if known[tid] {
+			for _, prev := range r.W.GetPreviousTasks(tid) {
+				v = math.Max(v, knownRank(prev))
+			}
+		}
+		knownMemo[tid] = v
+		return v
+	}
+	rank := computePlanRanks(r.W, reached, ownTime, knownRank)
+	log.Printf("EnergyLess: richiesta %s, rank delle funzioni (righe 6-12 dell'Alg. 1): %s", r.Id, rankSummary(r.W, rank))
+	queue := newRankQueue(rank)
+	for _, tid := range ready {
+		queue.push(tid)
 	}
 
 	// startAt: istante di inizio stimato di ogni task, misurato dall'inizio
@@ -1174,9 +1276,8 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 
 	visited := make(map[TaskId]bool)
 	var visitOrder []TaskId
-	for len(ready) > 0 {
-		tid := ready[0]
-		ready = ready[1:]
+	for queue.len() > 0 {
+		tid := queue.pop() // [punto 33] il task pronto con rank più alto
 		if visited[tid] {
 			continue
 		}
@@ -1198,11 +1299,22 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 		outputs := viaOriginSources(inputsOf[tid])
 
 		if ft, isFunc := task.(*FunctionTask); isFunc {
-			// [punto 28] Capacità di ogni candidato all'istante di inizio
-			// stimato del task: stato letto meno le prenotazioni attive in
-			// quell'istante (rami paralleli e altre richieste in corso).
-			taskStart := planTime.Add(time.Duration(startAt[tid] * float64(time.Second)))
-			taskCandidates := policy.candidatesAt(candidates, taskStart)
+			// [punto 28, corretto il 01/12 col punto 34] Capacità di ogni
+			// candidato: stato letto meno il PICCO delle prenotazioni attive
+			// durante tutto l'intervallo [inizio, fine) del task su quel
+			// candidato. L'intervallo dipende dal candidato e dalla variante
+			// (durata, attesa dei segmenti), quindi il controllo si fa in
+			// estimateOnCandidate tramite questa funzione; prima si guardava
+			// solo l'istante di inizio, e una prenotazione che comincia
+			// mentre il task è in esecuzione non veniva vista.
+			reserved := func(c elCandidate, fromSec, toSec float64) (float64, float64) {
+				if c.key == "CLOUD" {
+					return 0, 0 // capacità infinita, il cloud non si prenota
+				}
+				from := planTime.Add(time.Duration(fromSec * float64(time.Second)))
+				to := planTime.Add(time.Duration(toSec * float64(time.Second)))
+				return policy.reservedPeak(c.key, from, to)
+			}
 			// [punto 29] Attesa e ritardo dovuti ai segmenti, per candidato.
 			exits := exitsToOrigin(r.W, tid)
 			segment := func(c elCandidate, ownSec float64) (float64, float64) {
@@ -1234,8 +1346,9 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 				last := !functionTasksLeft(r.W, p, tid, placement, knownPlacement)
 				accFactor = accuracyCorrectionFactor(accBeta, policy.accuracy.gamma, placedCount+1, last)
 			}
-			if est := policy.placeFunctionTask(r, tid, ft, taskCandidates, origin, inputsOf[tid], shipped, segment, residualDeadline, startAt[tid], minAccuracy, accChain, accFactor, &deadlineAtRisk); est != nil {
+			if est := policy.placeFunctionTask(r, tid, ft, candidates, origin, inputsOf[tid], shipped, segment, reserved, residualDeadline, startAt[tid], minAccuracy, accChain, accFactor, &deadlineAtRisk); est != nil {
 				placement[tid] = est
+				est.rank = rank[tid] // [punto 33] per una ripianificazione successiva
 				idx, isJoined, d := segmentFor(tid, est.candidate)
 				realStart := startAt[tid] + est.waitSec
 				startTime := planTime.Add(time.Duration(realStart * float64(time.Second)))
@@ -1296,7 +1409,7 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 			}
 			pending[s]--
 			if pending[s] == 0 && !blocked[s] {
-				ready = append(ready, s)
+				queue.push(s) // [punto 33] rank = tempo medio + max rank dei predecessori
 			}
 		}
 	}
@@ -1335,6 +1448,7 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 	}
 
 	logPlan(r.Id, placement, makespan, residualDeadline)
+	log.Printf("EnergyLess: richiesta %s, ordine di pianificazione (rank): %s", r.Id, planOrderSummary(r.W, visitOrder, rank))
 	if len(segs) > 0 {
 		log.Printf("EnergyLess: richiesta %s, segmenti remoti del piano: %s", r.Id, segmentsSummary(segs))
 	}
@@ -1430,19 +1544,31 @@ func segmentsSummary(segs []*elSegment) string {
 // residua, soglia di accuratezza e trasferimenti dati). Ritorna nil se il
 // task resta fuori dal piano (funzione non trovata o nessuna coppia
 // fattibile): in quel caso girerà sull'origine.
-func (policy *EnergyLessPolicy) placeFunctionTask(r *Request, tid TaskId, ft *FunctionTask, candidates []elCandidate, origin elCandidate, inputs []elDataSource, shipped map[string]bool, segment func(elCandidate, float64) (float64, float64), residualDeadline, start, minAccuracy, accChain, accFactor float64, deadlineAtRisk *bool) *elEstimate {
+func (policy *EnergyLessPolicy) placeFunctionTask(r *Request, tid TaskId, ft *FunctionTask, candidates []elCandidate, origin elCandidate, inputs []elDataSource, shipped map[string]bool, segment func(elCandidate, float64) (float64, float64), reserved func(elCandidate, float64, float64) (float64, float64), residualDeadline, start, minAccuracy, accChain, accFactor float64, deadlineAtRisk *bool) *elEstimate {
 	f, found := function.GetFunction(ft.Func)
 	if !found {
 		log.Printf("EnergyLess: funzione %s del task %s non trovata, task lasciato fuori dal piano", ft.Func, tid)
 		return nil
 	}
+	// [punto 32] Il risultato torna all'origine anche quando il task precede
+	// un ChoiceTask: il ChoiceTask gira sull'origine, e i task del ramo scelto
+	// vengono pianificati solo dopo, quando l'input risulta già sull'origine,
+	// quindi nessun altro conterebbe quel ritorno.
+	beforeChoice := feedsChoiceTask(r.W, ft)
+	returnKey := ""
+	if beforeChoice {
+		returnKey = "back|" + string(tid)
+	}
 	flow := elDataFlow{
 		origin:         origin,
 		inputs:         inputs,
-		returnToOrigin: isLastFunctionTask(r.W, ft),
+		returnToOrigin: isLastFunctionTask(r.W, ft) || beforeChoice,
+		returnKey:      returnKey,
 		baseFunc:       f.Name,
 		shipped:        shipped,
-		segment:        segment, // [punto 29]
+		segment:        segment,  // [punto 29]
+		reserved:       reserved, // [punto 34]
+		startSec:       start,    // [punto 34]
 	}
 
 	// Budget residuo per QUESTO task (punto 13, esteso col punto 24): la
@@ -1681,9 +1807,9 @@ func (policy *EnergyLessPolicy) reserve(requestId string, tid TaskId, est *elEst
 	if est.candidate.key == "CLOUD" {
 		return
 	}
-	mem, cpu := 0.0, 1.0
+	mem, cpu := 0.0, minTaskCores
 	if fn, ok := function.GetFunction(est.functionName); ok {
-		mem, cpu = float64(fn.MemoryMB), fn.CPUDemand
+		mem, cpu = float64(fn.MemoryMB), taskCPUDemand(fn) // [punto 31] almeno 1 core
 	}
 	policy.resMu.Lock()
 	defer policy.resMu.Unlock()
@@ -1707,27 +1833,45 @@ func (policy *EnergyLessPolicy) updateReservation(requestId string, tid TaskId, 
 	}
 }
 
-// candidatesAt restituisce una copia dei candidati con memoria e CPU
-// disponibili all'istante at: stato letto meno le prenotazioni attive in
-// quell'istante (start <= at < end). Un task in catena parte quando finisce
-// il precedente, quindi non vede la prenotazione del precedente (riuso dello
-// stesso core); i rami paralleli e le richieste concorrenti invece si sommano.
-func (policy *EnergyLessPolicy) candidatesAt(candidates []elCandidate, at time.Time) []elCandidate {
+// reservedPeak è il picco di memoria e CPU prenotati sul nodo nell'intervallo
+// [from, to) (punto 34): vedi reservationPeak.
+func (policy *EnergyLessPolicy) reservedPeak(node string, from, to time.Time) (memMB, cpu float64) {
 	policy.resMu.Lock()
 	defer policy.resMu.Unlock()
-	out := append([]elCandidate(nil), candidates...)
-	for i := range out {
-		if out[i].key == "CLOUD" {
-			continue
-		}
-		for _, res := range policy.reservations {
-			if res.node == out[i].key && !at.Before(res.start) && at.Before(res.end) {
-				out[i].availMemMB -= res.memMB
-				out[i].availCPU -= res.cpu
-			}
+	return reservationPeak(policy.reservations, node, from, to)
+}
+
+// reservationPeak calcola il massimo, nell'intervallo [from, to), della
+// memoria e della CPU prenotate sul nodo (punto 34, sostituisce candidatesAt
+// del punto 28, che guardava solo l'istante from). Le prenotazioni sono
+// intervalli [start, end): la somma delle prenotazioni attive cresce solo
+// quando ne inizia una, quindi il picco si trova in from o all'inizio di una
+// prenotazione interna all'intervallo. Un task in catena parte quando finisce
+// il precedente e non vede la sua prenotazione (intervalli semiaperti: riuso
+// dello stesso core); i rami paralleli e le richieste concorrenti che si
+// sovrappongono, anche solo in parte, si sommano.
+func reservationPeak(reservations []elReservation, node string, from, to time.Time) (memMB, cpu float64) {
+	if !to.After(from) {
+		to = from.Add(time.Nanosecond) // intervallo vuoto: si guarda solo l'istante from
+	}
+	points := []time.Time{from}
+	for _, res := range reservations {
+		if res.node == node && res.start.After(from) && res.start.Before(to) {
+			points = append(points, res.start)
 		}
 	}
-	return out
+	for _, at := range points {
+		var m, c float64
+		for _, res := range reservations {
+			if res.node == node && !at.Before(res.start) && at.Before(res.end) {
+				m += res.memMB
+				c += res.cpu
+			}
+		}
+		memMB = math.Max(memMB, m)
+		cpu = math.Max(cpu, c)
+	}
+	return memMB, cpu
 }
 
 // pruneReservations toglie le prenotazioni che lo stato dei nodi riflette già
@@ -1838,8 +1982,10 @@ func (policy *EnergyLessPolicy) RequestCompleted(r *Request, err error) {
 	// dei task eseguiti), per confrontare la strategia greedy con quella con
 	// fattore correttivo.
 	finalAccuracy := -1.0
+	var finalPlacement map[TaskId]*elEstimate
 	if entry, ok := policy.cache[r.Id]; ok && entry.placement != nil {
 		finalAccuracy = chosenAccuracy(&r.Progress, entry.placement)
+		finalPlacement = entry.placement
 	}
 	delete(policy.cache, r.Id)
 	remaining := len(policy.cache)
@@ -1876,6 +2022,70 @@ func (policy *EnergyLessPolicy) RequestCompleted(r *Request, err error) {
 	}
 	log.Printf("EnergyLess: richiesta %s %s%s | contatori: completate %d, entro la deadline %d (%.1f%%), con errore %d | piani in cache: %d",
 		r.Id, outcome, accuracy, completed, within, pct, failed, remaining)
+	if err == nil && finalPlacement != nil {
+		policy.logRequestSummary(r, finalPlacement, finalAccuracy, respT)
+	}
+}
+
+// logRequestSummary scrive il consuntivo di una richiesta completata (punto
+// 30, confronto tra strategie): una riga con campi chiave=valore, letta da
+// scripts/summarize-energyless-accuracy.sh. Per ogni task eseguito confronta
+// la stima del piano con l'esecuzione reale (ExecReport):
+//   - tempo: somma delle durate di esecuzione (Duration) dei task e tempo di
+//     risposta della richiesta;
+//   - energia di calcolo: potenza di un core del nodo scelto × durata reale
+//     (stesso modello della policy, punto 22);
+//   - CO2: energia reale × intensità di carbonio del nodo;
+//   - costo: costo della regione × durata reale (Eq. 13).
+//
+// I valori stimati sono quelli del piano (comprendono anche i trasferimenti,
+// qui trascurabili: output di pochi byte e costo di trasferimento 0).
+func (policy *EnergyLessPolicy) logRequestSummary(r *Request, placement map[TaskId]*elEstimate, accuracy, respT float64) {
+	ids := make([]TaskId, 0, len(placement))
+	for tid := range placement {
+		if r.Progress.Status[tid] != Skipped {
+			ids = append(ids, tid)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	var estTime, estEnergy, estCO2, estCost float64
+	var realTime, realEnergy, realCO2, realCost float64
+	variants := make([]string, 0, len(ids))
+	missing := 0
+	for _, tid := range ids {
+		est := placement[tid]
+		estTime += est.completionTime.Seconds()
+		estEnergy += est.energyJoules
+		estCO2 += est.carbonGrams
+		estCost += est.cost
+		variants = append(variants, fmt.Sprintf("%s:%s", tid, est.functionName))
+
+		rep, ok := r.ExecReport.Reports["Function_"+string(tid)]
+		if !ok || rep == nil {
+			missing++
+			continue
+		}
+		energy := corePowerW(est.candidate) * rep.Duration
+		realTime += rep.Duration
+		realEnergy += energy
+		realCO2 += (energy / 3.6e6) * est.candidate.co2Intensity
+		realCost += regionCost(est.candidate.area) * rep.Duration
+	}
+
+	beta := policy.accuracy.beta
+	if policy.accuracy.betaFromVariants {
+		beta = workflowVariantsBeta(r.W)
+	}
+	note := ""
+	if missing > 0 {
+		note = fmt.Sprintf(" | report_mancanti=%d", missing)
+	}
+	log.Printf("EnergyLess: consuntivo richiesta %s | workflow=%s strategia=%s beta=%.3f gamma=%.2f soglia=%.3f | accuratezza=%.4f | "+
+		"tempo_task_stimato=%.3f tempo_task_reale=%.3f risposta=%.3f | energia_stimata=%.2f energia_reale=%.2f | "+
+		"co2_stimata=%.6f co2_reale=%.6f | costo_stimato=%.6f costo_reale=%.6f | varianti=%s%s",
+		r.Id, r.W.Name, policy.accuracy.strategy, beta, policy.accuracy.gamma, policy.minAccuracyThreshold(r), accuracy,
+		estTime, realTime, respT, estEnergy, realEnergy, estCO2, realCO2, estCost, realCost, strings.Join(variants, ","), note)
 }
 
 // Stats restituisce i contatori delle richieste dall'avvio del nodo (punto
@@ -2019,54 +2229,152 @@ func mergePlans(placement map[TaskId]*elEstimate, visited map[TaskId]bool, added
 	return mp, mv
 }
 
-// rankReadyTasks ordina i task pronti per rank decrescente (tempo medio
-// stimato più alto = priorità più alta, stile HEFT/upward-rank).
-// Ranking dei task pronti (righe 6-12, Alg. 1): r_f = tempo medio
-// stimato sulle istanze candidate.
-func (policy *EnergyLessPolicy) rankReadyTasks(r *Request, tasks []TaskId, candidates []elCandidate) []TaskId {
-	type ranked struct {
-		id   TaskId
-		rank float64
+// avgEstimatedExecTime è il tempo di esecuzione medio stimato della funzione
+// sulle istanze candidate, la parte "propria" del rank di una funzione (riga 9
+// dell'Alg. 1): per ogni candidato la metrica di Prometheus, altrimenti la
+// misura del tuning (punto 20), altrimenti default.exec.time (punto 18).
+func (policy *EnergyLessPolicy) avgEstimatedExecTime(funcName string, candidates []elCandidate) float64 {
+	if len(candidates) == 0 {
+		return 0
 	}
 	rm := metrics.GetMetrics()
-	ranks := make([]ranked, 0, len(tasks))
-
-	for _, tid := range tasks {
-		ft, isFunc := r.W.Tasks[tid].(*FunctionTask)
-		if !isFunc {
-			ranks = append(ranks, ranked{id: tid, rank: 0})
-			continue
+	sum := 0.0
+	for _, c := range candidates {
+		t := estimateExecTime(rm, c, funcName)
+		if t <= 0 {
+			if tv, ok := policy.tuning.lookup(c, funcName); ok && tv.execTime > 0 {
+				t = tv.execTime
+			} else {
+				t = policy.fallbackExecTime()
+			}
 		}
-		var sum float64
-		for _, c := range candidates {
-			t := estimateExecTime(rm, c, ft.Func)
-			if t <= 0 {
-				if tv, ok := policy.tuning.lookup(c, ft.Func); ok && tv.execTime > 0 {
-					t = tv.execTime // misura del tuning da file (punto 20)
-				} else {
-					t = policy.fallbackExecTime() // nessuna metrica reale: default.exec.time (punto 18)
+		sum += t
+	}
+	return sum / float64(len(candidates))
+}
+
+// rankEpsilon: due rank che differiscono meno di così sono pari merito, e
+// vale l'ordine di ingresso nella coda (punto 33).
+const rankEpsilon = 1e-9
+
+// computePlanRanks calcola il rank di tutti i task raggiungibili dal piano
+// (punto 33, righe 6-12 dell'Alg. 1), in ordine topologico: tempo proprio
+// (ownTime, 0 per i task strutturali) più il massimo rank dei predecessori.
+// Un predecessore fuori dal piano (eseguito, o pianificato in un piano
+// precedente) contribuisce con outside(pred), se outside non è nil.
+func computePlanRanks(w *Workflow, reached map[TaskId]bool, ownTime func(TaskId) float64, outside func(TaskId) float64) map[TaskId]float64 {
+	rank := make(map[TaskId]float64, len(reached))
+	pending := make(map[TaskId]int, len(reached))
+	for tid := range reached {
+		for _, prev := range w.GetPreviousTasks(tid) {
+			if reached[prev] {
+				pending[tid]++
+			}
+		}
+	}
+	var queue []TaskId
+	for tid := range reached {
+		if pending[tid] == 0 {
+			queue = append(queue, tid)
+		}
+	}
+	sort.Slice(queue, func(i, j int) bool { return queue[i] < queue[j] })
+	for len(queue) > 0 {
+		tid := queue[0]
+		queue = queue[1:]
+		fromPreds := 0.0
+		for _, prev := range w.GetPreviousTasks(tid) {
+			if reached[prev] {
+				fromPreds = math.Max(fromPreds, rank[prev])
+			} else if outside != nil {
+				fromPreds = math.Max(fromPreds, outside(prev))
+			}
+		}
+		rank[tid] = ownTime(tid) + fromPreds
+		for _, s := range planSuccessors(w.Tasks[tid]) {
+			if reached[s] {
+				if pending[s]--; pending[s] == 0 {
+					queue = append(queue, s)
 				}
 			}
-			sum += t
 		}
-		avg := 0.0
-		if len(candidates) > 0 {
-			avg = sum / float64(len(candidates))
-		}
-		ranks = append(ranks, ranked{id: tid, rank: avg})
 	}
+	// Prudenza: un task rimasto senza rank (grafo inatteso) vale il tempo proprio.
+	for tid := range reached {
+		if _, ok := rank[tid]; !ok {
+			rank[tid] = ownTime(tid)
+		}
+	}
+	return rank
+}
 
-	for i := 1; i < len(ranks); i++ {
-		for j := i; j > 0 && ranks[j].rank > ranks[j-1].rank; j-- {
-			ranks[j], ranks[j-1] = ranks[j-1], ranks[j]
+// elRankQueue è la coda dei task pronti di buildPlan, ordinata per i rank già
+// calcolati da computePlanRanks (punto 33, riga 13 dell'Alg. 1): pop estrae il
+// task con rank più alto; a pari rank il primo entrato.
+type elRankQueue struct {
+	rank  map[TaskId]float64
+	seq   map[TaskId]int
+	items []TaskId
+	next  int
+}
+
+func newRankQueue(rank map[TaskId]float64) *elRankQueue {
+	return &elRankQueue{rank: rank, seq: make(map[TaskId]int)}
+}
+
+func (q *elRankQueue) push(tid TaskId) {
+	q.seq[tid] = q.next
+	q.next++
+	q.items = append(q.items, tid)
+}
+
+func (q *elRankQueue) pop() TaskId {
+	bi := 0
+	for i := 1; i < len(q.items); i++ {
+		a, b := q.items[i], q.items[bi]
+		if q.rank[a] > q.rank[b]+rankEpsilon || (math.Abs(q.rank[a]-q.rank[b]) <= rankEpsilon && q.seq[a] < q.seq[b]) {
+			bi = i
 		}
 	}
+	tid := q.items[bi]
+	q.items = append(q.items[:bi], q.items[bi+1:]...)
+	return tid
+}
 
-	out := make([]TaskId, len(ranks))
-	for i, rk := range ranks {
-		out[i] = rk.id
+func (q *elRankQueue) len() int { return len(q.items) }
+
+// rankSummary elenca per il log i FunctionTask del piano con il loro rank, in
+// ordine di rank decrescente (punto 33).
+func rankSummary(w *Workflow, rank map[TaskId]float64) string {
+	ids := make([]TaskId, 0, len(rank))
+	for tid := range rank {
+		if _, isFunc := w.Tasks[tid].(*FunctionTask); isFunc {
+			ids = append(ids, tid)
+		}
 	}
-	return out
+	sort.Slice(ids, func(i, j int) bool {
+		if math.Abs(rank[ids[i]]-rank[ids[j]]) > rankEpsilon {
+			return rank[ids[i]] > rank[ids[j]]
+		}
+		return ids[i] < ids[j]
+	})
+	parts := make([]string, 0, len(ids))
+	for _, tid := range ids {
+		parts = append(parts, fmt.Sprintf("%s %.2f", tid, rank[tid]))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// planOrderSummary descrive per il log l'ordine in cui buildPlan ha
+// pianificato i FunctionTask, con il loro rank (punto 33).
+func planOrderSummary(w *Workflow, order []TaskId, rank map[TaskId]float64) string {
+	parts := make([]string, 0, len(order))
+	for _, tid := range order {
+		if _, isFunc := w.Tasks[tid].(*FunctionTask); isFunc {
+			parts = append(parts, fmt.Sprintf("%s(%.2f)", tid, rank[tid]))
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 // gatherCandidates raccoglie le istanze candidate: se stesso (locale), i vicini edge
@@ -2379,7 +2687,10 @@ func (policy *EnergyLessPolicy) estimateOnCandidate(rm metrics.RetrievedMetrics,
 	// CLOUD il controllo è saltato interamente, perché si assume capacità
 	// infinita (deciso 02/10, vedi gatherCandidates()).
 	if c.key != "CLOUD" {
-		if float64(fn.MemoryMB) > c.availMemMB || fn.CPUDemand > c.availCPU {
+		// [punto 31] almeno 1 core, coerente con il modello energetico:
+		// con CPUDemand = 0 (funzione creata senza --cpu) ρ_i non verrebbe
+		// mai controllato.
+		if float64(fn.MemoryMB) > c.availMemMB || taskCPUDemand(fn) > c.availCPU {
 			return 0, nil, false
 		}
 	}
@@ -2438,6 +2749,21 @@ func (policy *EnergyLessPolicy) estimateOnCandidate(rm metrics.RetrievedMetrics,
 	var waitSec, penaltySec float64
 	if flow.segment != nil {
 		waitSec, penaltySec = flow.segment(c, completion.Seconds())
+	}
+
+	// [NUOVO 01/12, punto 34] Vincolo di capacità sull'intero intervallo di
+	// esecuzione: il task occupa memoria e CPU da quando parte (fine dei
+	// predecessori più l'eventuale attesa) a quando finisce. Le prenotazioni
+	// di altri task (rami paralleli, richieste concorrenti) attive in un
+	// qualsiasi istante di quell'intervallo contano con il loro picco. Il
+	// controllo sullo stato letto, all'inizio della funzione, resta come
+	// filtro veloce.
+	if c.key != "CLOUD" && flow.reserved != nil {
+		from := flow.startSec + waitSec
+		resMem, resCPU := flow.reserved(c, from, from+completion.Seconds())
+		if float64(fn.MemoryMB) > c.availMemMB-resMem || taskCPUDemand(fn) > c.availCPU-resCPU {
+			return execTime, nil, false
+		}
 	}
 
 	if !math.IsInf(residualDeadline, 1) && completion.Seconds()+waitSec+penaltySec > residualDeadline {
@@ -2580,8 +2906,12 @@ type elDataSource struct {
 type elDataFlow struct {
 	origin         elCandidate    // nodo da cui parte la richiesta (centro della stella)
 	inputs         []elDataSource // dove si trovano gli input del task (uno per predecessore, più di uno per un join) e quanto pesano
-	returnToOrigin bool           // ultimo task funzione: il risultato torna all'origine
-	baseFunc       string         // funzione del task, per la dimensione dell'output di una variante senza metrica
+	returnToOrigin bool           // ultimo task funzione, o task prima di un ChoiceTask: il risultato torna all'origine
+	// [punto 32] chiave della tratta di ritorno all'origine ("back|task|nodo"),
+	// la stessa che userebbe un consumatore: l'energia del ritorno si conta
+	// una volta sola. Vuota per l'ultimo task del workflow.
+	returnKey string
+	baseFunc  string // funzione del task, per la dimensione dell'output di una variante senza metrica
 	// shipped: tratte già pagate (energia, CO2, costo) da task posizionati
 	// prima nello stesso piano; letta durante la stima, aggiornata da
 	// buildPlan dopo ogni scelta (doppio conteggio, 21/11).
@@ -2591,6 +2921,12 @@ type elDataFlow struct {
 	// segmento remoto in cui il task entrerebbe; ownSec è la durata del task
 	// su c (trasferimenti compresi). Impostata da buildPlan.
 	segment func(c elCandidate, ownSec float64) (waitSec, penaltySec float64)
+	// [punto 34] reserved, se non nil, ritorna il picco di memoria (MB) e CPU
+	// prenotati sul candidato c nell'intervallo [fromSec, toSec), in secondi
+	// dall'istante del piano; startSec è l'inizio stimato del task (fine dei
+	// predecessori). Impostati da buildPlan.
+	reserved func(c elCandidate, fromSec, toSec float64) (memMB, cpu float64)
+	startSec float64
 }
 
 // elTransfer è la stima dei trasferimenti di un task su un candidato.
@@ -2702,8 +3038,19 @@ func (policy *EnergyLessPolicy) transferEstimate(flow elDataFlow, c elCandidate,
 			return total, false
 		}
 	}
-	if flow.returnToOrigin && c.key != flow.origin.key && !add(c, flow.origin, outBytes, outBytes, nil) {
-		return total, false
+	if flow.returnToOrigin && c.key != flow.origin.key {
+		var keys []string
+		energyBytes := outBytes
+		if flow.returnKey != "" {
+			key := flow.returnKey + "|" + c.key
+			keys = []string{key}
+			if paid(key) {
+				energyBytes = 0
+			}
+		}
+		if !add(c, flow.origin, outBytes, energyBytes, keys) {
+			return total, false
+		}
 	}
 	return total, true
 }
@@ -2823,7 +3170,9 @@ func predecessorOutputBytesSeen(w *Workflow, tid TaskId, seen map[TaskId]bool) f
 // isLastFunctionTask dice se dopo ft, seguendo i task unari, si arriva alla
 // fine del workflow senza altri FunctionTask: in quel caso il suo risultato
 // torna all'origine. Davanti a un ChoiceTask o a un ParallelTask risponde
-// false (il ramo non è noto staticamente: sarà rivisto con quei punti).
+// false: il ritorno prima di un ChoiceTask lo gestisce feedsChoiceTask (punto
+// 32); dopo un ParallelTask il ritorno lo contano i task dei rami, pianificati
+// nello stesso piano (tratta "back" in transferEstimate).
 func isLastFunctionTask(w *Workflow, ft *FunctionTask) bool {
 	next := ft.GetNext()
 	for steps := 0; steps <= len(w.Tasks); steps++ {
@@ -2834,6 +3183,27 @@ func isLastFunctionTask(w *Workflow, ft *FunctionTask) bool {
 		case *FunctionTask:
 			return false
 		case *EndTask:
+			return true
+		case UnaryTask:
+			next = t.GetNext()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// feedsChoiceTask dice se l'output del FunctionTask ft va a un ChoiceTask,
+// direttamente o attraverso task strutturali a successore unico (Pass) (punto
+// 32). Il ChoiceTask gira sull'origine, quindi l'output deve tornarci; i task
+// del ramo scelto si pianificano solo dopo, con l'input già sull'origine.
+func feedsChoiceTask(w *Workflow, ft *FunctionTask) bool {
+	next := ft.GetNext()
+	for steps := 0; steps <= len(w.Tasks) && next != ""; steps++ {
+		switch t := w.Tasks[next].(type) {
+		case *FunctionTask, *EndTask:
+			return false
+		case ConditionalTask:
 			return true
 		case UnaryTask:
 			next = t.GetNext()
@@ -2865,6 +3235,21 @@ func energyJoules(c elCandidate, execTimeSec float64) float64 {
 	return corePowerW(c) * execTimeSec
 }
 
+// minTaskCores è il numero minimo di core occupati da una funzione (punto 31):
+// il modello energetico del 18/11 assume 1 core per funzione.
+const minTaskCores = 1.0
+
+// taskCPUDemand è la CPU occupata da una funzione per il controllo di capacità
+// (ρ_i) e le prenotazioni (punto 31): max(CPUDemand, 1). CPUDemand vale 0 per
+// le funzioni create senza --cpu, e in quel caso la policy non toglierebbe CPU
+// né controllerebbe la capacità, in contrasto con il modello energetico (1
+// core per funzione). Una CPUDemand dichiarata maggiore di 1 resta rispettata
+// per la capacità, mentre l'energia continua a usare la potenza di 1 core
+// (semplificazione del 18/11).
+func taskCPUDemand(fn *function.Function) float64 {
+	return math.Max(fn.CPUDemand, minTaskCores)
+}
+
 // corePowerW è la potenza di un singolo core del candidato (punto 22):
 // consumption.processing.power si riferisce all'intero nodo, quindi si divide
 // per il numero di core. Se il numero di core è sconosciuto (<= 0) si usa la
@@ -2889,7 +3274,7 @@ func idleEnergyJoules(c elCandidate, execTimeSec float64) float64 {
 // remote_offloading_policy.go::prepareParameters() per stimare ψ_i^f dalle
 // metriche Prometheus già raccolte (AvgEdgeExecutionTime / AvgRemoteExecutionTime).
 // Ritorna 0 se non esiste ancora una metrica reale per (candidato, funzione-
-// o-variante): il chiamante (estimateOnCandidate/rankReadyTasks) decide
+// o-variante): il chiamante (estimateOnCandidate/avgEstimatedExecTime) decide
 // quale fallback applicare.
 func estimateExecTime(rm metrics.RetrievedMetrics, c elCandidate, funcName string) float64 {
 	if c.key == "CLOUD" {
