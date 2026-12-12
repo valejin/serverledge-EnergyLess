@@ -201,7 +201,11 @@ func MetricsRetriever() {
 				retrievedMetrics.AvgInputSize = make(map[string]float64)
 			}
 
-			query = fmt.Sprintf("%s{}", BRANCH_COUNT)
+			// [EnergyLess, punto 36] Somma dei contatori di tutti i nodi: con il
+			// piano unico un ChoiceTask può essere eseguito su un nodo remoto, e
+			// senza "sum by" la serie di un nodo sovrascriveva quella di un altro
+			// con le stesse etichette (task, next_task).
+			query = fmt.Sprintf("sum by (task, next_task) (%s)", BRANCH_COUNT)
 			frequencyPerTaskAndNextOne, err := retrieveByTaskAndNextTask(query, api, ctx)
 			if err != nil {
 				log.Printf("Error in retrieveByTaskAndNextTask: %v\n", err)

@@ -101,7 +101,7 @@ func TestRetimeSeparateNodes(t *testing.T) {
 func TestExitsToOrigin(t *testing.T) {
 	w, _, _ := segmentsTestWorkflow(t)
 	for tid, want := range map[TaskId]bool{"Euler1": true, "RamoX": true, "RamoW1": false, "RamoW3": false, "Join": true} {
-		if got := exitsToOrigin(w, tid); got != want {
+		if got := exitsToOrigin(w, tid, false); got != want {
 			t.Errorf("exitsToOrigin(%s) = %v, atteso %v", tid, got, want)
 		}
 	}
@@ -160,7 +160,7 @@ func planOrderForTest(w *Workflow, own map[TaskId]float64) []TaskId {
 		reached[t] = true
 		toVisit = append(toVisit, planSuccessors(w.Tasks[t])...)
 	}
-	rank := computePlanRanks(w, reached, func(tid TaskId) float64 { return own[tid] }, nil)
+	rank := computePlanRanks(w, reached, func(tid TaskId) float64 { return own[tid] }, nil, nil)
 	q := newRankQueue(rank)
 	q.push(w.Start.Id)
 	var order []TaskId
@@ -223,7 +223,7 @@ func TestComputePlanRanks(t *testing.T) {
 		reached[tid] = true
 	}
 	own := map[TaskId]float64{"Euler1": 5, "RamoX": 5, "RamoY": 5, "RamoW1": 6, "RamoW2": 4.5, "RamoW3": 5.4, "Join": 4.5}
-	rank := computePlanRanks(w, reached, func(tid TaskId) float64 { return own[tid] }, nil)
+	rank := computePlanRanks(w, reached, func(tid TaskId) float64 { return own[tid] }, nil, nil)
 	checks := map[TaskId]float64{
 		"Euler1": 5,
 		"RamoX":  10,   // 5 + Euler1 (attraverso il Fork)
@@ -240,7 +240,7 @@ func TestComputePlanRanks(t *testing.T) {
 	// ripianificazione: RamoY raggiunto da solo, il suo predecessore (Scelta)
 	// è di un piano precedente con rank 10
 	only := map[TaskId]bool{"RamoY": true}
-	r2 := computePlanRanks(w, only, func(tid TaskId) float64 { return own[tid] }, func(TaskId) float64 { return 10 })
+	r2 := computePlanRanks(w, only, func(tid TaskId) float64 { return own[tid] }, func(TaskId) float64 { return 10 }, nil)
 	if !near(r2["RamoY"], 15) {
 		t.Errorf("rank di RamoY in ripianificazione = %.2f, atteso 15", r2["RamoY"])
 	}

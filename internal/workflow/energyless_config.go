@@ -74,6 +74,20 @@ type energyLessFileConfig struct {
 	AccuracyBeta             *float64 `yaml:"accuracy.correction.beta"`
 	AccuracyBetaFromVariants *bool    `yaml:"accuracy.correction.beta.from.variants"`
 	AccuracyGamma            *float64 `yaml:"accuracy.correction.gamma"`
+
+	// [punto 35, prof. Russo Russo 11/12] Strategia "budget": dopo n task la
+	// catena deve valere almeno α_min^(1 - ((N_tot - n)/N_tot)^γ); con γ = 1
+	// (default, versione base) è α_min^(n/N_tot).
+	AccuracyBudgetGamma *float64 `yaml:"accuracy.budget.gamma"`
+
+	// [punto 36, ricevimento del 07/12] Gestione dei ChoiceTask:
+	// "most-probable" (default: piano unico con il ramo più probabile,
+	// ripianificazione solo se a runtime si prende un altro ramo) oppure
+	// "replan" (comportamento del punto 27: piano fermo al ChoiceTask e
+	// ripianificazione dopo). choice.history.file: file JSON in cui salvare
+	// lo storico dei rami presi (profilo che sopravvive ai riavvii).
+	ChoiceStrategy    *string `yaml:"choice.strategy"`
+	ChoiceHistoryFile *string `yaml:"choice.history.file"`
 }
 
 // energyLessParams sono i parametri risolti (file > chiavi principali >
@@ -91,24 +105,28 @@ type energyLessParams struct {
 	tuning             energyLessTuning
 	cloudCores         float64 // core di un nodo cloud, per la potenza di un core (punto 22)
 	accuracy           energyLessAccuracyParams
+	choice             elChoiceParams // punto 36
 }
 
 // Strategie per il vincolo globale di accuratezza (punto 30).
 const (
 	accuracyStrategyGreedy    = "greedy"
 	accuracyStrategyCorrected = "corrected"
+	accuracyStrategyBudget    = "budget" // punto 35
 
-	defaultAccuracyBeta  = 0.2 // perdita media di accuratezza delle varianti (esempio del 18/11)
-	defaultAccuracyGamma = 1.0 // il prof. indica γ tra 1/2 e 1
+	defaultAccuracyBeta        = 0.2 // perdita media di accuratezza delle varianti (esempio del 18/11)
+	defaultAccuracyGamma       = 1.0 // il prof. indica γ tra 1/2 e 1
+	defaultAccuracyBudgetGamma = 1.0 // versione base α_min^(n/N_tot), da provare per prima (11/12)
 )
 
 // energyLessAccuracyParams sono i parametri del fattore correttivo
 // dell'accuratezza (punto 30).
 type energyLessAccuracyParams struct {
-	strategy         string  // greedy | corrected
-	beta             float64 // β, perdita media di accuratezza delle varianti
-	betaFromVariants bool    // se true, β si calcola a ogni piano dalle varianti del workflow
-	gamma            float64 // γ, velocità con cui la correzione si riassorbe
+	strategy         string  // greedy | corrected | budget
+	beta             float64 // β, perdita media di accuratezza delle varianti (corrected)
+	betaFromVariants bool    // se true, β si calcola a ogni piano dalle varianti del workflow (corrected)
+	gamma            float64 // γ, velocità con cui la correzione si riassorbe (corrected)
+	budgetGamma      float64 // γ della strategia budget (punto 35); 1 = versione base
 }
 
 // loadEnergyLessParams risolve i parametri della policy. Parte dai valori
@@ -133,10 +151,12 @@ func loadEnergyLessParams() energyLessParams {
 		defaultInitTime:    defaultFallbackTime,
 		cloudCores:         defaultCloudCores,
 		accuracy: energyLessAccuracyParams{
-			strategy: accuracyStrategyGreedy,
-			beta:     defaultAccuracyBeta,
-			gamma:    defaultAccuracyGamma,
+			strategy:    accuracyStrategyGreedy,
+			beta:        defaultAccuracyBeta,
+			gamma:       defaultAccuracyGamma,
+			budgetGamma: defaultAccuracyBudgetGamma,
 		},
+		choice: elChoiceParams{strategy: choiceStrategyMostProbable},
 	}
 
 	path := config.GetString(config.WORKFLOW_OFFLOADING_POLICY_ENERGYLESS_CONFIG_PATH, "")
@@ -173,11 +193,11 @@ func loadEnergyLessParams() energyLessParams {
 	// [punto 30] Strategia e parametri del vincolo di accuratezza.
 	if fc.AccuracyStrategy != nil {
 		switch *fc.AccuracyStrategy {
-		case accuracyStrategyGreedy, accuracyStrategyCorrected:
+		case accuracyStrategyGreedy, accuracyStrategyCorrected, accuracyStrategyBudget:
 			p.accuracy.strategy = *fc.AccuracyStrategy
 		default:
-			log.Printf("EnergyLess: invalid accuracy.strategy=%q in config file (must be %q or %q), ignored",
-				*fc.AccuracyStrategy, accuracyStrategyGreedy, accuracyStrategyCorrected)
+			log.Printf("EnergyLess: invalid accuracy.strategy=%q in config file (must be %q, %q or %q), ignored",
+				*fc.AccuracyStrategy, accuracyStrategyGreedy, accuracyStrategyCorrected, accuracyStrategyBudget)
 		}
 	}
 	overrideFloat(&p.accuracy.beta, fc.AccuracyBeta, "accuracy.correction.beta",
@@ -186,6 +206,23 @@ func loadEnergyLessParams() energyLessParams {
 		func(v float64) bool { return v >= 0.5 && v <= 1 })
 	if fc.AccuracyBetaFromVariants != nil {
 		p.accuracy.betaFromVariants = *fc.AccuracyBetaFromVariants
+	}
+	// [punto 35] γ della strategia budget: > 0 (γ < 1 più prudente all'inizio,
+	// γ > 1 meno prudente).
+	overrideFloat(&p.accuracy.budgetGamma, fc.AccuracyBudgetGamma, "accuracy.budget.gamma", positive)
+
+	// [punto 36] Strategia dei ChoiceTask e file dello storico dei rami.
+	if fc.ChoiceStrategy != nil {
+		switch *fc.ChoiceStrategy {
+		case choiceStrategyMostProbable, choiceStrategyReplan:
+			p.choice.strategy = *fc.ChoiceStrategy
+		default:
+			log.Printf("EnergyLess: invalid choice.strategy=%q in config file (must be %q or %q), ignored",
+				*fc.ChoiceStrategy, choiceStrategyMostProbable, choiceStrategyReplan)
+		}
+	}
+	if fc.ChoiceHistoryFile != nil {
+		p.choice.historyFile = *fc.ChoiceHistoryFile
 	}
 
 	if fc.TuningFile != nil && *fc.TuningFile != "" {
@@ -247,10 +284,28 @@ func logEnergyLessParams(p energyLessParams, path string) {
 	}
 	log.Printf("EnergyLess: parameters from %s: weights(time=%.3g energy=%.3g carbon=%.3g cost=%.3g) placementTTL=%d defaultMinAccuracy=%.3g defaultExecTime=%.3gs defaultInitTime=%.3gs cloudCores=%.3g",
 		source, p.weights.time, p.weights.energy, p.weights.carbon, p.weights.cost, p.placementTTL, p.defaultMinAccuracy, p.defaultExecTime, p.defaultInitTime, p.cloudCores)
-	beta := fmt.Sprintf("%.3g", p.accuracy.beta)
-	if p.accuracy.betaFromVariants {
-		beta = "dalle varianti"
+	switch p.accuracy.strategy {
+	case accuracyStrategyBudget:
+		log.Printf("EnergyLess: vincolo di accuratezza: strategia budget (catena dopo n task >= soglia^(1 - ((N_tot-n)/N_tot)^gamma), gamma=%.3g)",
+			p.accuracy.budgetGamma)
+	case accuracyStrategyCorrected:
+		beta := fmt.Sprintf("%.3g", p.accuracy.beta)
+		if p.accuracy.betaFromVariants {
+			beta = "dalle varianti"
+		}
+		log.Printf("EnergyLess: vincolo di accuratezza: strategia corrected (fattore 1 - beta^(gamma*n), beta=%s, gamma=%.3g)",
+			beta, p.accuracy.gamma)
+	default:
+		log.Printf("EnergyLess: vincolo di accuratezza: strategia greedy (soglia / catena)")
 	}
-	log.Printf("EnergyLess: vincolo di accuratezza: strategia %s (fattore 1 - beta^(gamma*n), beta=%s, gamma=%.3g)",
-		p.accuracy.strategy, beta, p.accuracy.gamma)
+	history := "solo in memoria"
+	if p.choice.historyFile != "" {
+		history = "file " + p.choice.historyFile
+	}
+	switch p.choice.strategy {
+	case choiceStrategyReplan:
+		log.Printf("EnergyLess: ChoiceTask: strategia replan (piano fermo al ChoiceTask, ripianificazione dopo l'esecuzione), storico dei rami %s", history)
+	default:
+		log.Printf("EnergyLess: ChoiceTask: strategia most-probable (piano unico con il ramo più probabile), storico dei rami %s", history)
+	}
 }
