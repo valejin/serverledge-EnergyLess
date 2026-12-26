@@ -1956,8 +1956,12 @@ func (policy *EnergyLessPolicy) computeDecisionsFromPlacement(p *Progress, place
 		// un altro nodo). Il motore invia comunque solo i task pronti
 		// (dispatchReadyTasks filtra ToExecute su ReadyToExecute).
 		toExecute := make([]TaskId, 0, len(placement))
+		// [CORRETTO 26/12] Si escludono i task già eseguiti o scartati: il
+		// motore allega gli input di tutti i task del piano
+		// (prepareOffloadData), quindi al secondo offload verso lo stesso
+		// nodo rispediva anche gli input dei task già eseguiti lì.
 		for tid, est := range placement {
-			if est.candidate.key == key {
+			if est.candidate.key == key && p.Status[tid] != Executed && p.Status[tid] != Skipped {
 				toExecute = append(toExecute, tid)
 			}
 		}
