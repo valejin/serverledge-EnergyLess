@@ -51,6 +51,36 @@ func GetBool(key string, defaultValue bool) bool {
 	}
 }
 
+// GetStringSlice returns the configured list of strings for a key, or nil.
+func GetStringSlice(key string) []string {
+	if viper.IsSet(key) {
+		return viper.GetStringSlice(key)
+	}
+	return nil
+}
+
+// RemoteAreas returns the cloud areas used for offloading: the list in
+// registry.remote.areas if set, otherwise registry.remote.area alone. The
+// primary area (registry.remote.area) is always first, duplicates removed.
+func RemoteAreas() []string {
+	var areas []string
+	seen := map[string]bool{}
+	add := func(a string) {
+		if a != "" && !seen[a] {
+			seen[a] = true
+			areas = append(areas, a)
+		}
+	}
+	add(GetString(REGISTRY_REMOTE_AREA, ""))
+	for _, a := range GetStringSlice(REGISTRY_REMOTE_AREAS) {
+		add(a)
+	}
+	return areas
+}
+
+// GetStringMapFloat64 reads a map of numbers (e.g. area -> value). YAML gives
+// integers (400) as int and decimals (0.5) as float64: both are accepted, as
+// well as numeric strings.
 func GetStringMapFloat64(key string) map[string]float64 {
 	raw := viper.GetStringMap(key)
 	if raw == nil {
@@ -62,15 +92,27 @@ func GetStringMapFloat64(key string) map[string]float64 {
 		switch vTyped := v.(type) {
 		case float64:
 			m[k] = vTyped
+		case float32:
+			m[k] = float64(vTyped)
+		case int:
+			m[k] = float64(vTyped)
+		case int64:
+			m[k] = float64(vTyped)
+		case int32:
+			m[k] = float64(vTyped)
+		case uint:
+			m[k] = float64(vTyped)
+		case uint64:
+			m[k] = float64(vTyped)
 		case string:
 			vfloat, err := strconv.ParseFloat(vTyped, 64)
 			if err != nil {
-				log.Printf("Invaid float value for key %s: %v", k, v)
+				log.Printf("Invalid float value for key %s: %v", k, v)
 				continue
 			}
 			m[k] = vfloat
 		default:
-			log.Printf("Invaid value for key %s: %v", k, v)
+			log.Printf("Invalid value for key %s: %v (%T)", k, v, v)
 			continue
 		}
 	}

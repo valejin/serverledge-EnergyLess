@@ -1,17 +1,12 @@
-# my global config
 global:
-  scrape_interval: 15s # Set the scrape interval to every 15 seconds. Default is every 1 minute.
-  evaluation_interval: 15s # Evaluate rules every 15 seconds. The default is every 1 minute.
+  scrape_interval: 15s
+  evaluation_interval: 15s
 
 scrape_configs:
-  # The job name is added as a label `job=<job_name>` to any timeseries scraped from this config.
-  - job_name: "serverledge"
-
-    # metrics_path defaults to '/metrics'
-    # scheme defaults to 'http'.
-
+  # Il Pushgateway raccoglie le metriche spinte da tutti i nodi Serverledge.
+  # honor_labels mantiene le etichette dei nodi (node, function) invece di
+  # sostituirle con quelle del Pushgateway.
+  - job_name: "pushgateway"
+    honor_labels: true
     static_configs:
-      #- targets: ["192.168.8.67:1323", "192.168.8.67:1324"]
-      - targets: ["192.168.8.67:1323", "192.168.8.67:1324"]
-
-
+      - targets: ["localhost:9091"]

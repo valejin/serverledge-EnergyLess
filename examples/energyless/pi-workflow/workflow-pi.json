@@ -1,0 +1,67 @@
+{
+  "Comment": "Calcolo di pi come integrale di 4*sqrt(1-x^2) su [a, b]: 5 rami in parallelo (un quinto ciascuno), poi la somma. Ogni pi-int-<i> ha due varianti: -trap (trapezi, 1e7 pannelli) e -fast (Simpson, 6400 pannelli).",
+  "StartAt": "Integrate",
+  "States": {
+    "Integrate": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "Integrate0",
+          "States": {
+            "Integrate0": {
+              "Type": "Task",
+              "Resource": "pi-int-0",
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "Integrate1",
+          "States": {
+            "Integrate1": {
+              "Type": "Task",
+              "Resource": "pi-int-1",
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "Integrate2",
+          "States": {
+            "Integrate2": {
+              "Type": "Task",
+              "Resource": "pi-int-2",
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "Integrate3",
+          "States": {
+            "Integrate3": {
+              "Type": "Task",
+              "Resource": "pi-int-3",
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "Integrate4",
+          "States": {
+            "Integrate4": {
+              "Type": "Task",
+              "Resource": "pi-int-4",
+              "End": true
+            }
+          }
+        }
+      ],
+      "Next": "Reduce"
+    },
+    "Reduce": {
+      "Type": "Task",
+      "Resource": "pi-reduce",
+      "End": true
+    }
+  }
+}

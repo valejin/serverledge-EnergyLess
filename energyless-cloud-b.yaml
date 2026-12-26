@@ -1,0 +1,33 @@
+# Nodo cloud B: seconda regione cloud (punto 38).
+# In locale simula il cloud "vicino ma ad alta intensita' di carbonio":
+# area cloud_region_b, trace PL (assegnato nel file delle regioni).
+# Su GCP corrispondera' alla regione europe-central2 (Varsavia).
+api.port: 1329
+registry.udp.port: 9871
+registry.area: "cloud_region_b"
+registry.node.id: "cloud-b"
+regions.file.path: "./examples/energyless/regions-edge-cloud.yaml"
+
+# Il cloud esegue solo i task ricevuti dagli edge, senza rilanciarli altrove.
+scheduler.policy: localonly
+
+# Memoria per i container, come il cloud A (8 GB in locale; su GCP 14 GB
+# su 16 della VM n2-standard-4, come nel deploy di Pallagrosi).
+container.pool.memory: 8192
+
+# Potenze: stessi valori di prova del cloud A, per confrontare i due cloud
+# solo per CO2, latenza e banda. EnergyLess, per i candidati cloud, legge
+# la potenza dal file delle regioni (blocco cloud_region_b).
+consumption.processing.power: 400.0
+consumption.idle.power: 150.0
+consumption.energy.tx: 5120.0
+consumption.energy.rx: 3072.0
+
+# Metriche: il nodo spinge i suoi tempi al Pushgateway, cosi' EnergyLess ha
+# tempi, avvii e cold start misurati per l'area cloud_region_b.
+metrics.enabled: true
+metrics.prometheus.host: 127.0.0.1
+metrics.prometheus.port: 9090
+metrics.prometheus.pushgateway.host: 127.0.0.1
+metrics.prometheus.pushgateway.port: 9091
+metrics.retriever.interval: 15

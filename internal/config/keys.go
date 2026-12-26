@@ -220,3 +220,9 @@ const WORKFLOW_OFFLOADING_POLICY_ENERGYLESS_NODE_TO_DATA_STORE_STORAGE_COST = "w
 const WORKFLOW_OFFLOADING_POLICY_ENERGYLESS_CLOUD_TO_DATA_STORE_STORAGE_COST = "workflow.offloading.policy.energyless.cloud2datastore.storage.cost"
 
 const WORKFLOW_OFFLOADING_POLICY_ENERGYLESS_CONFIG_PATH = "workflow.offloading.policy.energyless.config.path"
+
+// (optional, EnergyLess) list of all cloud areas that EnergyLess considers as
+// offloading candidates, one candidate per area (e.g. two cloud regions with
+// different carbon intensity). If unset, only registry.remote.area is used.
+// The other policies keep using registry.remote.area only.
+const REGISTRY_REMOTE_AREAS = "registry.remote.areas"

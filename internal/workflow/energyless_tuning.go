@@ -135,7 +135,7 @@ func (t energyLessTuning) lookup(c elCandidate, funcName string) (tunedValues, b
 		return tunedValues{}, false
 	}
 	kind := tuningKindEdge
-	if c.key == "CLOUD" {
+	if isCloudKey(c.key) {
 		kind = tuningKindCloud
 	}
 	tv, ok := t[funcName][kind]

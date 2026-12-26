@@ -578,6 +578,32 @@
 //     contano le previsioni corrette/errate (log). Lo stato finale si
 //     legge dal Progress aggiornato dal motore (r.Progress sull'origine
 //     resta vuoto: prima chosenAccuracy a fine richiesta lo leggeva).
+//  37. [17/12] Costo di esecuzione come nel paper FGCS: region.cost è un
+//     prezzo in $/GB-s e il costo è region.cost × memoria della funzione
+//     (GB) × tempo di esecuzione (s) (executionCost, functionMemoryGB). Prima
+//     era region.cost × tempo, uguale per tutte le funzioni. Valori proposti
+//     come nel paper: 0 per gli edge, 0,00001 $/GB-s brown, 0,00002
+//     intermedia, 0,00003 green. Nota: ILP/HEFTless leggono la stessa chiave
+//     region.cost con il significato di prima.
+//  38. [17/12, ricevimento del 7/12: due regioni cloud] Più aree cloud come
+//     candidati: un candidato per ogni area di config.RemoteAreas()
+//     (registry.remote.area, più le aree di registry.remote.areas), con
+//     chiave "CLOUD:<area>" (cloudKey, isCloudKey). Per ogni area: target
+//     (load balancer o nodo, cloudTarget), CO2 live con ultimo valore noto
+//     per area, potenza dal file delle regioni, tempi/init/cold start
+//     misurati nell'area (CloudRegion* del retriever, ora calcolati per tutte
+//     le aree), banda e latenza per area (cloud.bandwidth, cloud.latency nel
+//     file del nodo). Le altre policy continuano a usare solo
+//     registry.remote.area.
+//  39. [19/12, prof. Russo Russo su Teams] Il fattore correttivo
+//     dell'accuratezza (strategie corrected e budget) conta solo i task che
+//     hanno varianti: N_tot è il numero di FunctionTask del percorso previsto
+//     la cui funzione ha almeno una variante valida, n la posizione del task
+//     tra questi. Un task senza varianti ha fattore 1 (ha solo la funzione
+//     originale, accuratezza 1) e non fa avanzare n. Prima N_tot contava tutti
+//     i task: in car-detection (7 task, solo DetectCar con variante) MobileNet
+//     (0.75) veniva scelto solo con soglia 0.3; ora con N_tot = 1 il vincolo
+//     di DetectCar coincide con la soglia.
 package workflow
 
 import (
@@ -744,6 +770,19 @@ type EnergyLessPolicy struct {
 	cloudCO2Mu           sync.Mutex
 	lastKnownCloudCO2    float64
 	hasLastKnownCloudCO2 bool
+	// [punto 38] Più regioni cloud: ultima CO2 nota e target (load balancer o
+	// nodo) di ciascuna area cloud diversa da quella principale, con
+	// l'istante dell'ultima ricerca in etcd. Protetti da cloudCO2Mu.
+	lastKnownCloudCO2ByArea map[string]float64
+	cloudTargets            map[string]elCloudTarget
+}
+
+// elCloudTarget è il nodo (load balancer o nodo semplice) che riceve gli
+// offload verso un'area cloud diversa da registry.remote.area [punto 38].
+type elCloudTarget struct {
+	node      registration.NodeRegistration
+	ok        bool
+	refreshed time.Time
 }
 
 func (policy *EnergyLessPolicy) Init() {
@@ -802,7 +841,7 @@ func (policy *EnergyLessPolicy) Init() {
 // su cui l'attuale task pronto potrebbe essere eseguito (locale, un vicino
 // edge, o il target cloud unico configurato per l'offloading verticale).
 type elCandidate struct {
-	key              string // registration key del nodo, oppure "CLOUD"
+	key              string // registration key del nodo, oppure cloudKey(area) per un'area cloud (punto 38)
 	apiURL           string // usato per popolare OffloadingDecision.RemoteHost
 	isLocal          bool
 	area             string
@@ -827,8 +866,11 @@ type elEstimate struct {
 	energyJoules   float64       // E^f, Eq. 7: esecuzione (1 core) + dati, senza ε_i idle dal 20/11 (punto 22)
 	carbonGrams    float64       // CO^f, Eq. 10 (senza ε_i idle dal 15/11, punto 19; termine storage ξ_j: approssimato con ξ_i, confermato corretto 22/10 — vedi estimateOnCandidate)
 	cost           float64       // Z^f = CC^f + CT^f + CS^f, Eq. 13+14+15
-	accuracy       float64       // ∈[0,1], [NUOVO 30/10] accuratezza della funzione/variante scelta rispetto a quella richiesta dal task: 1.0 per la funzione del task, Function.Utility per una variante sostituta (vedi selectBest)
-	objective      float64       // somma pesata normalizzata, Eq. 22
+	// memoryGB: memoria della funzione/variante valutata, in GB. [punto 37]
+	// Il costo di esecuzione è region.cost ($/GB-s) × memoryGB × tempo.
+	memoryGB  float64
+	accuracy  float64 // ∈[0,1], [NUOVO 30/10] accuratezza della funzione/variante scelta rispetto a quella richiesta dal task: 1.0 per la funzione del task, Function.Utility per una variante sostituta (vedi selectBest)
+	objective float64 // somma pesata normalizzata, Eq. 22
 	// timeSource: da dove viene il tempo di esecuzione stimato — "misura"
 	// (metrica di Prometheus, via Pushgateway), "tuning" (file del tuning,
 	// punto 20), "speedup" (variante senza misura: tempo della base diviso
@@ -1213,9 +1255,14 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 	// posizione del task tra i FunctionTask piazzati nella richiesta (1 per
 	// il primo), compresi quelli di un piano precedente (ripianificazione
 	// dopo un ChoiceTask, scartati esclusi, come in chosenAccuracy).
+	// [punto 39] Contano solo i task che hanno varianti.
+	hasVariants := newVariantsChecker()
 	placedCount := 0
 	for tid := range knownPlacement {
-		if p.Status[tid] != Skipped {
+		if p.Status[tid] == Skipped {
+			continue
+		}
+		if ft, ok := r.W.Tasks[tid].(*FunctionTask); ok && hasVariants(ft.Func) {
 			placedCount++
 		}
 	}
@@ -1224,7 +1271,7 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 		if policy.accuracy.betaFromVariants {
 			accBeta = workflowVariantsBeta(r.W)
 		}
-		log.Printf("EnergyLess: richiesta %s, vincolo di accuratezza con fattore correttivo: soglia %.3f, beta %.3f, gamma %.3g, task già piazzati %d, accuratezza di partenza %.3f",
+		log.Printf("EnergyLess: richiesta %s, vincolo di accuratezza con fattore correttivo: soglia %.3f, beta %.3f, gamma %.3g, task con varianti già piazzati %d, accuratezza di partenza %.3f",
 			r.Id, minAccuracy, accBeta, policy.accuracy.gamma, placedCount, accChain)
 	}
 	// [punto 35] Strategia budget: numero totale di FunctionTask del workflow
@@ -1232,8 +1279,9 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 	totalTasks := 0
 	if policy.accuracy.strategy == accuracyStrategyBudget {
 		// [punto 36] Con il piano unico N_tot conta solo il percorso previsto.
-		totalTasks = functionTasksTotal(r.W, p, presumedSkipped)
-		log.Printf("EnergyLess: richiesta %s, vincolo di accuratezza con budget distribuito: soglia %.3f, gamma %.3g, task totali %d, task già piazzati %d, accuratezza di partenza %.3f",
+		// [punto 39] e solo i task che hanno varianti.
+		totalTasks = variantTasksTotal(r.W, p, presumedSkipped, hasVariants)
+		log.Printf("EnergyLess: richiesta %s, vincolo di accuratezza con budget distribuito: soglia %.3f, gamma %.3g, task con varianti %d, già piazzati %d, accuratezza di partenza %.3f",
 			r.Id, minAccuracy, policy.accuracy.budgetGamma, totalTasks, placedCount, accChain)
 	}
 
@@ -1416,7 +1464,7 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 			// solo l'istante di inizio, e una prenotazione che comincia
 			// mentre il task è in esecuzione non veniva vista.
 			reserved := func(c elCandidate, fromSec, toSec float64) (float64, float64) {
-				if c.key == "CLOUD" {
+				if isCloudKey(c.key) {
 					return 0, 0 // capacità infinita, il cloud non si prenota
 				}
 				from := planTime.Add(time.Duration(fromSec * float64(time.Second)))
@@ -1449,12 +1497,15 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 				return wait, penalty
 			}
 			// [punto 30] Fattore correttivo per questo task (1 con greedy).
+			// [punto 39] Un task senza varianti ha fattore 1.
 			accFactor := 1.0
-			switch policy.accuracy.strategy {
-			case accuracyStrategyCorrected:
-				last := !functionTasksLeft(r.W, p, tid, placement, knownPlacement, presumedSkipped)
+			taskHasVariants := hasVariants(ft.Func)
+			switch {
+			case !taskHasVariants:
+			case policy.accuracy.strategy == accuracyStrategyCorrected:
+				last := !variantTasksLeft(r.W, p, tid, placement, knownPlacement, presumedSkipped, hasVariants)
 				accFactor = accuracyCorrectionFactor(accBeta, policy.accuracy.gamma, placedCount+1, last)
-			case accuracyStrategyBudget:
+			case policy.accuracy.strategy == accuracyStrategyBudget:
 				// [punto 35] accFactor = α_min^(1 - e(n))
 				accFactor = accuracyBudgetFactor(minAccuracy, policy.accuracy.budgetGamma, placedCount+1, totalTasks)
 			}
@@ -1493,7 +1544,9 @@ func (policy *EnergyLessPolicy) buildPlan(r *Request, p *Progress, candidates []
 					}
 				}
 				accChain *= est.accuracy
-				placedCount++
+				if taskHasVariants {
+					placedCount++
+				}
 				outputs = []elDataSource{{loc: est.candidate, bytes: outputBytes(est.functionName, ft.Func), producer: tid}}
 			} else {
 				outputs = []elDataSource{{loc: origin, bytes: outputBytes(ft.Func, ft.Func), viaOrigin: true, producer: tid}}
@@ -1983,7 +2036,7 @@ type elReservation struct {
 // reserve registra la prenotazione del task appena posizionato. Il cloud non
 // si prenota (capacità infinita, deciso il 02/10). Va chiamata con planMu.
 func (policy *EnergyLessPolicy) reserve(requestId string, tid TaskId, est *elEstimate, start time.Time) {
-	if est.candidate.key == "CLOUD" {
+	if isCloudKey(est.candidate.key) {
 		return
 	}
 	mem, cpu := 0.0, minTaskCores
@@ -2278,7 +2331,7 @@ func (policy *EnergyLessPolicy) logRequestSummary(r *Request, placement map[Task
 		realTime += rep.Duration
 		realEnergy += energy
 		realCO2 += (energy / 3.6e6) * est.candidate.co2Intensity
-		realCost += regionCost(est.candidate.area) * rep.Duration
+		realCost += executionCost(est.candidate.area, est.memoryGB, rep.Duration) // [punto 37]
 	}
 
 	beta := policy.accuracy.beta
@@ -2296,7 +2349,7 @@ func (policy *EnergyLessPolicy) logRequestSummary(r *Request, placement map[Task
 	}
 	log.Printf("EnergyLess: consuntivo richiesta %s | workflow=%s strategia=%s beta=%.3f gamma=%.2f soglia=%.3f | accuratezza=%.4f | "+
 		"tempo_task_stimato=%.3f tempo_task_reale=%.3f risposta=%.3f | energia_stimata=%.2f energia_reale=%.2f | "+
-		"co2_stimata=%.6f co2_reale=%.6f | costo_stimato=%.6f costo_reale=%.6f | varianti=%s%s",
+		"co2_stimata=%.6g co2_reale=%.6g | costo_stimato=%.6g costo_reale=%.6g | varianti=%s%s",
 		r.Id, r.W.Name, policy.accuracy.strategy, beta, gamma, policy.minAccuracyThreshold(r), accuracy,
 		estTime, realTime, respT, estEnergy, realEnergy, estCO2, realCO2, estCost, realCost, strings.Join(variants, ","), note)
 }
@@ -2423,6 +2476,68 @@ func functionTasksLeft(w *Workflow, p *Progress, tid TaskId, placement, known ma
 		}
 		if st := p.Status[id]; st == Executed || st == Skipped {
 			continue
+		}
+		return true
+	}
+	return false
+}
+
+// [punto 39] newVariantsChecker restituisce una funzione che dice se una
+// funzione ha almeno una variante valida, con una cache per la durata del
+// piano (il registry non viene interrogato più volte per la stessa funzione).
+func newVariantsChecker() func(string) bool {
+	cache := make(map[string]bool)
+	return func(name string) bool {
+		if v, ok := cache[name]; ok {
+			return v
+		}
+		has := false
+		if f, found := function.GetFunction(name); found {
+			has = len(validVariants(f)) > 0
+		}
+		cache[name] = has
+		return has
+	}
+}
+
+// variantTasksTotal conta i FunctionTask non scartati (né esclusi) la cui
+// funzione ha varianti (punto 39): è N_tot della strategia budget.
+func variantTasksTotal(w *Workflow, p *Progress, exclude map[TaskId]bool, hasVariants func(string) bool) int {
+	total := 0
+	for id, task := range w.Tasks {
+		ft, isFunc := task.(*FunctionTask)
+		if !isFunc || exclude[id] || !hasVariants(ft.Func) {
+			continue
+		}
+		if p != nil && p.Status[id] == Skipped {
+			continue
+		}
+		total++
+	}
+	return total
+}
+
+// variantTasksLeft dice se, oltre a tid, restano da piazzare FunctionTask con
+// varianti (punto 39): serve al fattore correttivo per riconoscere l'ultimo.
+func variantTasksLeft(w *Workflow, p *Progress, tid TaskId, placement, known map[TaskId]*elEstimate, exclude map[TaskId]bool, hasVariants func(string) bool) bool {
+	for id, task := range w.Tasks {
+		if id == tid || exclude[id] {
+			continue
+		}
+		ft, isFunc := task.(*FunctionTask)
+		if !isFunc || !hasVariants(ft.Func) {
+			continue
+		}
+		if _, ok := placement[id]; ok {
+			continue
+		}
+		if _, ok := known[id]; ok {
+			continue
+		}
+		if p != nil {
+			if st := p.Status[id]; st == Executed || st == Skipped {
+				continue
+			}
 		}
 		return true
 	}
@@ -2683,75 +2798,127 @@ func (policy *EnergyLessPolicy) gatherCandidates() []elCandidate {
 		})
 	}
 
-	if cloud := registration.GetRemoteOffloadingTarget(); cloud != nil {
-		// Deciso 02/10: il Cloud si assume a risorse infinite — niente query
-		// di stato per la CAPACITÀ, niente controllo di capacità (vedi
-		// estimateOnCandidate, che salta il vincolo per key == "CLOUD").
-		// availMemMB/availCPU restano quindi a zero e non vengono mai letti
-		// per questo candidato — questo non cambia con la query sotto, che
-		// riguarda solo la CO2Intensity, non le risorse.
-		//
-		// [RISOLTO punto 5 "Domande ancora aperte"] co2Intensity del cloud:
-		// query live allo stesso endpoint "/status" del load balancer
-		// cloud, con lo stesso pattern HTTP già usato in produzione da
-		// discoverCloudCandidates()/fetchNodeStatus() in
-		// internal/scheduling/co2_qos_policy.go (fetchNodeStatus non è
-		// esportata da quel package, quindi qui è reimplementata localmente
-		// in fetchCloudStatus(), stesso endpoint, stesso timeout 3s, stesso
-		// tipo di risposta registration.StatusInformation). Confermato da
-		// Cecilia (16/10): questo pattern è quello corretto, non serve
-		// altro.
-		//
-		// Fallback se la query fallisce (timeout, cloud irraggiungibile,
-		// status code non 200, JSON non decodificabile): si usa l'ULTIMO
-		// valore live ottenuto con successo dal cloud (lastKnownCloudCO2),
-		// non la CO2Intensity del nodo locale — Cecilia ha confermato
-		// (16/10) che quel fallback "ingenuo" copiato da
-		// discoverCloudCandidates() non è una scelta di design validata,
-		// solo un aspetto mai sistemato in quel codice, e ha lasciato la
-		// scelta a questa bozza. Il nodo locale come stand-in resta usato
-		// SOLO al primissimo fallimento, quando non esiste ancora nessun
-		// valore noto del cloud da riusare (caso limite: cloud irraggiungibile
-		// fin dalla primissima richiesta gestita da questo nodo).
-		cloudCO2 := 0.0
-		if status, err := fetchCloudStatus(*cloud); err == nil && status != nil {
-			cloudCO2 = status.CO2Intensity
-			policy.cloudCO2Mu.Lock()
-			policy.lastKnownCloudCO2 = cloudCO2
-			policy.hasLastKnownCloudCO2 = true
-			policy.cloudCO2Mu.Unlock()
-		} else {
-			policy.cloudCO2Mu.Lock()
-			if policy.hasLastKnownCloudCO2 {
-				cloudCO2 = policy.lastKnownCloudCO2
-			} else {
-				cloudCO2 = node.LocalResources.CO2Intensity() // stand-in solo alla primissima query fallita
-			}
-			policy.cloudCO2Mu.Unlock()
-			log.Printf("energyless: query live CO2Intensity del cloud (%s) fallita: %v — uso %v come fallback", cloud.APIUrl(), err, cloudCO2)
+	// [NUOVO 17/12, punto 38] Un candidato per ogni area cloud
+	// (config.RemoteAreas(): registry.remote.area e, se configurate, le aree
+	// di registry.remote.areas), con la sua CO2, la sua potenza e le sue
+	// misure. Prima c'era un solo candidato "CLOUD" per registry.remote.area.
+	for _, area := range config.RemoteAreas() {
+		if c, ok := policy.cloudCandidate(area); ok {
+			candidates = append(candidates, c)
 		}
-		c := elCandidate{
-			key:          "CLOUD",
-			apiURL:       cloud.APIUrl(),
-			area:         cloud.Area,
-			co2Intensity: cloudCO2,
-			cores:        policy.cloudCores, // il cloud non manda TotalCPU: cloud.cores del file della policy (punto 22)
-		}
-		if policy.regionsCfg != nil {
-			if info, ok := policy.regionsCfg.Area(cloud.Area); ok {
-				c.procPowerW = info.ProcessingPowerConsumption
-				c.idlePowerW = info.IdlePowerConsumption
-				// Stessa unità di consumption.energy.tx/rx dei nodi (nJ/byte):
-				// node.Resources la divide per 1e9, qui va fatto lo stesso
-				// (punto 23).
-				c.txEnergyJPerByte = info.TxEnergyConsumption / 1e9
-				c.rxEnergyJPerByte = info.RxEnergyConsumption / 1e9
-			}
-		}
-		candidates = append(candidates, c)
 	}
 
 	return candidates
+}
+
+// cloudCandidate costruisce il candidato di un'area cloud [punto 38].
+// Deciso 02/10: il cloud si assume a risorse infinite — niente controllo di
+// capacità (vedi estimateOnCandidate, che lo salta per i candidati cloud).
+//
+// CO2Intensity: query live allo stesso endpoint "/status" del target, come
+// discoverCloudCandidates()/fetchNodeStatus() in
+// internal/scheduling/co2_qos_policy.go (confermato da Cecilia il 16/10). Se
+// la query fallisce si usa l'ultimo valore noto di quell'area; solo alla
+// primissima query fallita la CO2 del nodo locale come stand-in.
+func (policy *EnergyLessPolicy) cloudCandidate(area string) (elCandidate, bool) {
+	target, ok := policy.cloudTarget(area)
+	if !ok {
+		return elCandidate{}, false
+	}
+	primary := area == config.GetString(config.REGISTRY_REMOTE_AREA, "")
+
+	cloudCO2 := 0.0
+	status, err := fetchCloudStatus(target)
+	policy.cloudCO2Mu.Lock()
+	if policy.lastKnownCloudCO2ByArea == nil {
+		policy.lastKnownCloudCO2ByArea = make(map[string]float64)
+	}
+	if err == nil && status != nil {
+		cloudCO2 = status.CO2Intensity
+		policy.lastKnownCloudCO2ByArea[area] = cloudCO2
+		if primary {
+			policy.lastKnownCloudCO2 = cloudCO2
+			policy.hasLastKnownCloudCO2 = true
+		}
+	} else if v, known := policy.lastKnownCloudCO2ByArea[area]; known {
+		cloudCO2 = v
+	} else {
+		cloudCO2 = node.LocalResources.CO2Intensity() // stand-in solo alla primissima query fallita
+	}
+	policy.cloudCO2Mu.Unlock()
+	if err != nil {
+		log.Printf("energyless: query live CO2Intensity del cloud %s (%s) fallita: %v — uso %v come fallback", area, target.APIUrl(), err, cloudCO2)
+	}
+
+	c := elCandidate{
+		key:          cloudKey(area),
+		apiURL:       target.APIUrl(),
+		area:         area,
+		co2Intensity: cloudCO2,
+		cores:        policy.cloudCores, // il cloud non manda TotalCPU: cloud.cores del file della policy (punto 22)
+	}
+	if policy.regionsCfg != nil {
+		if info, ok := policy.regionsCfg.Area(area); ok {
+			c.procPowerW = info.ProcessingPowerConsumption
+			c.idlePowerW = info.IdlePowerConsumption
+			// Stessa unità di consumption.energy.tx/rx dei nodi (nJ/byte):
+			// node.Resources la divide per 1e9, qui va fatto lo stesso
+			// (punto 23).
+			c.txEnergyJPerByte = info.TxEnergyConsumption / 1e9
+			c.rxEnergyJPerByte = info.RxEnergyConsumption / 1e9
+		}
+	}
+	return c, true
+}
+
+// cloudTargetRefresh: ogni quanto si rilegge da etcd il target di un'area
+// cloud secondaria (quello di registry.remote.area lo aggiorna già il
+// monitoraggio di Serverledge).
+const cloudTargetRefresh = 30 * time.Second
+
+// cloudTarget restituisce il nodo che riceve gli offload verso un'area
+// cloud [punto 38]: per registry.remote.area quello già scelto da
+// Serverledge (registration.GetRemoteOffloadingTarget); per le altre aree,
+// come fa Serverledge, il load balancer dell'area se c'è, altrimenti un nodo
+// qualsiasi dell'area, riletto da etcd al massimo ogni 30 s.
+func (policy *EnergyLessPolicy) cloudTarget(area string) (registration.NodeRegistration, bool) {
+	if area == config.GetString(config.REGISTRY_REMOTE_AREA, "") {
+		if t := registration.GetRemoteOffloadingTarget(); t != nil {
+			return *t, true
+		}
+		return registration.NodeRegistration{}, false
+	}
+	policy.cloudCO2Mu.Lock()
+	cached, found := policy.cloudTargets[area]
+	policy.cloudCO2Mu.Unlock()
+	if found && time.Since(cached.refreshed) < cloudTargetRefresh {
+		return cached.node, cached.ok
+	}
+
+	entry := elCloudTarget{refreshed: time.Now()}
+	if lbs, err := registration.GetLBInArea(area); err == nil {
+		for _, lb := range lbs {
+			entry.node, entry.ok = lb, true
+			break
+		}
+	}
+	if !entry.ok {
+		if n, err := registration.GetOneNodeInArea(area, false); err == nil {
+			entry.node, entry.ok = n, true
+		}
+	}
+	if !entry.ok {
+		log.Printf("energyless: nessun nodo trovato nell'area cloud %s", area)
+	} else if !found || cached.node.Key != entry.node.Key {
+		log.Printf("energyless: target cloud dell'area %s: %s", area, entry.node.APIUrl())
+	}
+	policy.cloudCO2Mu.Lock()
+	if policy.cloudTargets == nil {
+		policy.cloudTargets = make(map[string]elCloudTarget)
+	}
+	policy.cloudTargets[area] = entry
+	policy.cloudCO2Mu.Unlock()
+	return entry.node, entry.ok
 }
 
 // fetchCloudStatus interroga lo stato live del load balancer del target
@@ -2940,7 +3107,7 @@ func (policy *EnergyLessPolicy) estimateOnCandidate(rm metrics.RetrievedMetrics,
 	// corrisponde ad available CPU, già controllato qui): per il candidato
 	// CLOUD il controllo è saltato interamente, perché si assume capacità
 	// infinita (deciso 02/10, vedi gatherCandidates()).
-	if c.key != "CLOUD" {
+	if !isCloudKey(c.key) {
 		// [punto 31] almeno 1 core, coerente con il modello energetico:
 		// con CPUDemand = 0 (funzione creata senza --cpu) ρ_i non verrebbe
 		// mai controllato.
@@ -3012,7 +3179,7 @@ func (policy *EnergyLessPolicy) estimateOnCandidate(rm metrics.RetrievedMetrics,
 	// qualsiasi istante di quell'intervallo contano con il loro picco. Il
 	// controllo sullo stato letto, all'inizio della funzione, resta come
 	// filtro veloce.
-	if c.key != "CLOUD" && flow.reserved != nil {
+	if !isCloudKey(c.key) && flow.reserved != nil {
 		from := flow.startSec + waitSec
 		resMem, resCPU := flow.reserved(c, from, from+completion.Seconds())
 		if float64(fn.MemoryMB) > c.availMemMB-resMem || taskCPUDemand(fn) > c.availCPU-resCPU {
@@ -3048,7 +3215,13 @@ func (policy *EnergyLessPolicy) estimateOnCandidate(rm metrics.RetrievedMetrics,
 	// (trasmissione con l'intensità del mittente, ricezione con quella del
 	// destinatario), al posto dell'approssimazione ξ_j ≈ ξ_i.
 	carbonG := (energyJoules(c, execTime)/3.6e6)*c.co2Intensity + tr.carbonG // Eq. 10, J->kWh come emissions.joulesToKWh
-	cost := regionCost(c.area)*execTime + tr.cost                            // Eq. 13 (ΔC_i · ψ_i^f) + Eq. 14; niente CS^f (punto 23)
+	// [NUOVO 17/12, punto 37] Costo di esecuzione come nel paper FGCS:
+	// region.cost è un prezzo in $/GB-s, moltiplicato per la memoria della
+	// funzione (GB) e per il tempo di esecuzione (s). Prima era
+	// region.cost × tempo, cioè un prezzo per secondo uguale per tutte le
+	// funzioni.
+	memGB := functionMemoryGB(fn)
+	cost := executionCost(c.area, memGB, execTime) + tr.cost // Eq. 13 (ΔC_i · ψ_i^f) + Eq. 14; niente CS^f (punto 23)
 
 	return execTime, &elEstimate{
 		candidate:      c,
@@ -3057,6 +3230,7 @@ func (policy *EnergyLessPolicy) estimateOnCandidate(rm metrics.RetrievedMetrics,
 		energyJoules:   energyJ,
 		carbonGrams:    carbonG,
 		cost:           cost,
+		memoryGB:       memGB,
 		timeSource:     timeSource,
 		waitSec:        waitSec,
 		penaltySec:     penaltySec,
@@ -3093,14 +3267,15 @@ func estimateInitTime(rm metrics.RetrievedMetrics, c elCandidate, funcName strin
 		return p
 	}
 
-	if c.key == "CLOUD" {
+	if isCloudKey(c.key) {
+		// [punto 38] misure dell'area cloud del candidato
 		prob := 0.0 // comportamento ereditato da ILP/HEFTless se manca ogni dato
-		if p, found := rm.RemoteColdStartProbability[funcName]; found {
+		if p, found := rm.CloudRegionColdStartProbability[c.area][funcName]; found {
 			prob = clampProb(p)
 		} else if tuned && tv.coldStartProb >= 0 {
 			prob = tv.coldStartProb // punto 20
 		}
-		if t, ok := rm.AvgRemoteInitTime[funcName]; ok {
+		if t, ok := rm.AvgCloudRegionInitTime[c.area][funcName]; ok {
 			return t * prob
 		}
 		return fallbackInit * prob // nessun dato di init time: default.init.time (punto 18)
@@ -3322,7 +3497,8 @@ func (policy *EnergyLessPolicy) hop(src, dst elCandidate, bytes float64) (elTran
 	txJ := bytes * src.txEnergyJPerByte
 	rxJ := bytes * dst.rxEnergyJPerByte
 	return elTransfer{
-		seconds: bytes / (bandwidthMbps * 1_000_000 / 8),
+		// [punto 38] più la latenza della tratta verso un'area cloud, se configurata
+		seconds: bytes/(bandwidthMbps*1_000_000/8) + linkLatencySec(src, dst),
 		energyJ: txJ + rxJ,
 		carbonG: (txJ/3.6e6)*src.co2Intensity + (rxJ/3.6e6)*dst.co2Intensity,
 		cost:    bytes * policy.linkTransferCostPerByte(src, dst),
@@ -3333,18 +3509,66 @@ func (policy *EnergyLessPolicy) hop(src, dst elCandidate, bytes float64) (elTran
 // stessi default della RemoteOffloadingPolicy del main (commit 5107d34):
 // edge_to_edge_bandwidth tra due nodi edge, node2datastore.bandwidth tra un
 // nodo edge e il cloud.
+//
+// [punto 38] Con più regioni cloud la banda verso ciascuna area si può dare
+// per area (misurata con iperf3) nella chiave
+// workflow.offloading.policy.energyless.cloud.bandwidth (mappa area -> Mbps);
+// le aree senza valore usano node2datastore.bandwidth.
 func linkBandwidthMbps(src, dst elCandidate) float64 {
-	if src.key == "CLOUD" || dst.key == "CLOUD" {
+	if isCloudKey(src.key) || isCloudKey(dst.key) {
+		if v, ok := perCloudAreaValue(cloudBandwidthKey, src, dst); ok && v > 0 {
+			return v
+		}
 		return config.GetFloat(config.WORKFLOW_OFFLOADING_POLICY_NODE_TO_DATA_STORE_BANDWIDTH, 40.0)
 	}
 	return config.GetFloat(config.WORKFLOW_OFFLOADING_POLICY_EDGE_TO_EDGE_BANDWIDTH, 100.0)
+}
+
+// [punto 38] Banda e latenza per area cloud, nel file del nodo:
+//
+//	workflow.offloading.policy.energyless.cloud.bandwidth:   # Mbps
+//	  cloud_region_a: 500
+//	  cloud_region_b: 150
+//	workflow.offloading.policy.energyless.cloud.latency:     # ms, sola andata
+//	  cloud_region_a: 15
+//	  cloud_region_b: 50
+const (
+	cloudBandwidthKey = "workflow.offloading.policy.energyless.cloud.bandwidth"
+	cloudLatencyKey   = "workflow.offloading.policy.energyless.cloud.latency"
+)
+
+// perCloudAreaValue legge il valore per l'area cloud toccata dalla tratta
+// (quella di dst se cloud, altrimenti quella di src).
+func perCloudAreaValue(key string, src, dst elCandidate) (float64, bool) {
+	values := config.GetStringMapFloat64(key)
+	if len(values) == 0 {
+		return 0, false
+	}
+	area := src.area
+	if isCloudKey(dst.key) {
+		area = dst.area
+	}
+	v, ok := values[strings.ToLower(area)]
+	return v, ok
+}
+
+// linkLatencySec è la latenza (s) di una tratta verso o da un'area cloud,
+// se configurata; 0 tra nodi edge o senza valore.
+func linkLatencySec(src, dst elCandidate) float64 {
+	if !isCloudKey(src.key) && !isCloudKey(dst.key) {
+		return 0
+	}
+	if v, ok := perCloudAreaValue(cloudLatencyKey, src, dst); ok && v > 0 {
+		return v / 1000
+	}
+	return 0
 }
 
 // linkTransferCostPerByte è il costo per byte di una tratta (CT^f, Eq. 14):
 // cloud2datastore.transfer.cost se la tratta tocca il cloud,
 // node2datastore.transfer.cost tra nodi edge. Default 0.
 func (policy *EnergyLessPolicy) linkTransferCostPerByte(src, dst elCandidate) float64 {
-	if src.key == "CLOUD" || dst.key == "CLOUD" {
+	if isCloudKey(src.key) || isCloudKey(dst.key) {
 		return policy.cloudTransferCost
 	}
 	return policy.nodeTransferCost
@@ -3531,8 +3755,9 @@ func idleEnergyJoules(c elCandidate, execTimeSec float64) float64 {
 // o-variante): il chiamante (estimateOnCandidate/avgEstimatedExecTime) decide
 // quale fallback applicare.
 func estimateExecTime(rm metrics.RetrievedMetrics, c elCandidate, funcName string) float64 {
-	if c.key == "CLOUD" {
-		if t, ok := rm.AvgRemoteExecutionTime[funcName]; ok {
+	if isCloudKey(c.key) {
+		// [punto 38] tempo misurato nell'area cloud del candidato
+		if t, ok := rm.AvgCloudRegionExecutionTime[c.area][funcName]; ok {
 			return t
 		}
 		return 0
@@ -3554,6 +3779,22 @@ func regionCost(area string) float64 {
 		return v
 	}
 	return 0.0
+}
+
+// [punto 37] executionCost è il costo monetario di esecuzione di una
+// funzione: region.cost ($/GB-s, come nel paper FGCS) × memoria (GB) ×
+// tempo di esecuzione (s). Senza voce per l'area il costo è 0 (per esempio
+// gli edge).
+func executionCost(area string, memoryGB, execSec float64) float64 {
+	return regionCost(area) * memoryGB * execSec
+}
+
+// functionMemoryGB è la memoria dichiarata della funzione (o variante), in GB.
+func functionMemoryGB(fn *function.Function) float64 {
+	if fn == nil || fn.MemoryMB <= 0 {
+		return 0
+	}
+	return float64(fn.MemoryMB) / 1024
 }
 
 func safeDiv(v, max float64) float64 {
@@ -3684,3 +3925,14 @@ func maxFloat(a, b float64) float64 {
 //     client (il CLI invoke-workflow non ha un flag per MinAccuracy);
 //     (b) eventuale termine di accuratezza nello score.
 // ---------------------------------------------------------------------
+
+// [punto 38] Chiavi dei candidati cloud: una per area, "CLOUD:<area>".
+const cloudKeyPrefix = "CLOUD:"
+
+func cloudKey(area string) string { return cloudKeyPrefix + area }
+
+// isCloudKey dice se la chiave è quella di un candidato cloud (anche la
+// vecchia chiave "CLOUD", per compatibilità).
+func isCloudKey(key string) bool {
+	return key == "CLOUD" || strings.HasPrefix(key, cloudKeyPrefix)
+}

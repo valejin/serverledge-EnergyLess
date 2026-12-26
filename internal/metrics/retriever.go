@@ -247,53 +247,55 @@ func MetricsRetriever() {
 			retrievedMetrics.EdgeColdStartProbability = coldStartProbPerFunction
 
 			// CLOUD
-			cloudArea := config.GetString(config.REGISTRY_REMOTE_AREA, "")
-			if cloudArea != "" {
-				query = cloudRegionColdStartProbabilityQuery(cloudArea)
-				coldStartProbPerFunction, err := retrieveByFunction(query, api, ctx)
-				if err != nil {
-					log.Printf("Error in retrieveByFunction: %v", err)
-				}
-				retrievedMetrics.RemoteColdStartProbability = coldStartProbPerFunction
-				if retrievedMetrics.CloudRegionColdStartProbability == nil {
-					retrievedMetrics.CloudRegionColdStartProbability = make(map[string]map[string]float64)
-				}
-				retrievedMetrics.CloudRegionColdStartProbability[cloudArea] = coldStartProbPerFunction
+			// [EnergyLess, 17/12] Metriche per ogni area cloud di
+			// config.RemoteAreas() (registry.remote.area più, se configurate,
+			// le aree di registry.remote.areas), nelle mappe CloudRegion*
+			// indicizzate per area. Le mappe Remote* restano quelle dell'area
+			// principale (registry.remote.area), come prima, per le altre policy.
+			cloudAreas := config.RemoteAreas()
+			if len(cloudAreas) > 0 {
+				retrievedMetrics.CloudRegionColdStartProbability = make(map[string]map[string]float64)
+				retrievedMetrics.AvgCloudRegionExecutionTime = make(map[string]map[string]float64)
+				retrievedMetrics.AvgCloudRegionInitTime = make(map[string]map[string]float64)
+				retrievedMetrics.AvgCloudRegionCPUUsage = make(map[string]map[string]float64)
+				for i, cloudArea := range cloudAreas {
+					query = cloudRegionColdStartProbabilityQuery(cloudArea)
+					coldStartProbPerFunction, err := retrieveByFunction(query, api, ctx)
+					if err != nil {
+						log.Printf("Error in retrieveByFunction: %v", err)
+					}
+					retrievedMetrics.CloudRegionColdStartProbability[cloudArea] = coldStartProbPerFunction
 
-				query = cloudRegionAverageByFunctionQuery(EXECUTION_TIME, cloudArea)
-				avgFunDuration, err := retrieveByFunction(query, api, ctx)
-				if err != nil {
-					log.Printf("Error in retrieveByFunction: %v", err)
-				}
-				retrievedMetrics.AvgRemoteExecutionTime = avgFunDuration
-				if retrievedMetrics.AvgCloudRegionExecutionTime == nil {
-					retrievedMetrics.AvgCloudRegionExecutionTime = make(map[string]map[string]float64)
-				}
-				retrievedMetrics.AvgCloudRegionExecutionTime[cloudArea] = avgFunDuration
+					query = cloudRegionAverageByFunctionQuery(EXECUTION_TIME, cloudArea)
+					avgFunDuration, err := retrieveByFunction(query, api, ctx)
+					if err != nil {
+						log.Printf("Error in retrieveByFunction: %v", err)
+					}
+					retrievedMetrics.AvgCloudRegionExecutionTime[cloudArea] = avgFunDuration
 
-				query = cloudRegionAverageByFunctionQuery(INITIALIZATION_TIME, cloudArea)
-				avgInitTime, err := retrieveByFunction(query, api, ctx)
-				if err != nil {
-					log.Printf("Error in retrieveByFunction: %v", err)
-				}
-				retrievedMetrics.AvgRemoteInitTime = avgInitTime
-				if retrievedMetrics.AvgCloudRegionInitTime == nil {
-					retrievedMetrics.AvgCloudRegionInitTime = make(map[string]map[string]float64)
-				}
-				retrievedMetrics.AvgCloudRegionInitTime[cloudArea] = avgInitTime
+					query = cloudRegionAverageByFunctionQuery(INITIALIZATION_TIME, cloudArea)
+					avgInitTime, err := retrieveByFunction(query, api, ctx)
+					if err != nil {
+						log.Printf("Error in retrieveByFunction: %v", err)
+					}
+					retrievedMetrics.AvgCloudRegionInitTime[cloudArea] = avgInitTime
 
-				query = fmt.Sprintf(
-					`avg by (function) ((sum by (function, node) (%s_sum{node=~"\\(%s\\).*"})) / (sum by (function, node) (%s_count{node=~"\\(%s\\).*"})))`,
-					CPU_USAGE, cloudArea, CPU_USAGE, cloudArea,
-				)
-				avgCPUUsage, err := retrieveByFunction(query, api, ctx)
-				if err != nil {
-					log.Printf("Error retrieving cloud-region CPU usage for %s: %v", cloudArea, err)
+					query = fmt.Sprintf(
+						`avg by (function) ((sum by (function, node) (%s_sum{node=~"\\(%s\\).*"})) / (sum by (function, node) (%s_count{node=~"\\(%s\\).*"})))`,
+						CPU_USAGE, cloudArea, CPU_USAGE, cloudArea,
+					)
+					avgCPUUsage, err := retrieveByFunction(query, api, ctx)
+					if err != nil {
+						log.Printf("Error retrieving cloud-region CPU usage for %s: %v", cloudArea, err)
+					}
+					retrievedMetrics.AvgCloudRegionCPUUsage[cloudArea] = avgCPUUsage
+
+					if i == 0 { // area principale: registry.remote.area
+						retrievedMetrics.RemoteColdStartProbability = coldStartProbPerFunction
+						retrievedMetrics.AvgRemoteExecutionTime = avgFunDuration
+						retrievedMetrics.AvgRemoteInitTime = avgInitTime
+					}
 				}
-				if retrievedMetrics.AvgCloudRegionCPUUsage == nil {
-					retrievedMetrics.AvgCloudRegionCPUUsage = make(map[string]map[string]float64)
-				}
-				retrievedMetrics.AvgCloudRegionCPUUsage[cloudArea] = avgCPUUsage
 			} else {
 				retrievedMetrics.AvgRemoteExecutionTime = make(map[string]float64)
 				retrievedMetrics.AvgRemoteInitTime = make(map[string]float64)

@@ -1,0 +1,40 @@
+{
+  "_nota": "Descrizione dei workflow per scripts/el-exp.py. params: parametri di invocazione (oppure params_file con un JSON). direct_functions: funzioni da invocare direttamente in warmup (di solito le varianti, che il workflow invocato senza offloading non esegue). branches: quanti rami paralleli ha il workflow; in warmup le funzioni dirette si chiamano a gruppi di branches in parallelo, come girano nel workflow. Per un nuovo workflow (per esempio quello di Cecilia) basta aggiungere una voce.",
+  "car_detection_variants": {
+    "params_file": "~/tesi/serverledge-deployment/workflows/car-detection/input.json",
+    "direct_functions": [
+      "yoloFunc",
+      "mobilenetFunc"
+    ],
+    "branches": 1
+  },
+  "pi_integration": {
+    "params": {
+      "a": 0.0,
+      "b": 1.0
+    },
+    "direct_functions": [
+      "pi-int-0-trap",
+      "pi-int-1-trap",
+      "pi-int-2-trap",
+      "pi-int-3-trap",
+      "pi-int-4-trap",
+      "pi-int-0-fast",
+      "pi-int-1-fast",
+      "pi-int-2-fast",
+      "pi-int-3-fast",
+      "pi-int-4-fast"
+    ],
+    "branches": 5
+  },
+  "parallel-primes": {
+    "params": {
+      "start": 100000,
+      "end": 2000000
+    },
+    "direct_functions": [
+      "prime-finder-js"
+    ],
+    "branches": 5
+  }
+}

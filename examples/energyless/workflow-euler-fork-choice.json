@@ -1,0 +1,33 @@
+{
+  "Comment": "Fork con un ChoiceTask dentro un ramo, per EnergyLessPolicy (punto 27): Euler1, poi due rami in parallelo, RamoX -> Scelta -> (RamoY | RamoZ) e RamoW, poi Join. result è sempre una stringa, quindi viene scelto RamoY e RamoZ resta Skipped. Il Join va pianificato solo dopo la Scelta, con gli input di RamoY e RamoW.",
+  "StartAt": "Euler1",
+  "States": {
+    "Euler1": { "Type": "Task", "Resource": "euler_standard", "Next": "Fork" },
+    "Fork": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "RamoX",
+          "States": {
+            "RamoX": { "Type": "Task", "Resource": "euler_standard", "Next": "Scelta" },
+            "Scelta": {
+              "Type": "Choice",
+              "Choices": [ { "Variable": "$.result", "IsString": true, "Next": "RamoY" } ],
+              "Default": "RamoZ"
+            },
+            "RamoY": { "Type": "Task", "Resource": "euler_standard", "End": true },
+            "RamoZ": { "Type": "Task", "Resource": "euler_standard", "End": true }
+          }
+        },
+        {
+          "StartAt": "RamoW",
+          "States": {
+            "RamoW": { "Type": "Task", "Resource": "euler_standard", "End": true }
+          }
+        }
+      ],
+      "Next": "Join"
+    },
+    "Join": { "Type": "Task", "Resource": "euler_standard", "End": true }
+  }
+}
