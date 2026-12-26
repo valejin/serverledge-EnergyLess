@@ -352,6 +352,7 @@ func (policy *EnergyLessPolicy) dropMispredicted(r *Request, p *Progress, placem
 				removed = append(removed, tid)
 			}
 			delete(np, tid)
+			delete(r.Variants, tid)
 			delete(nv, tid)
 			delete(ne.choiceNode, tid)
 			delete(ne.predicted, tid) // ChoiceTask annidati: si riprevedono

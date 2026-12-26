@@ -194,6 +194,42 @@ func TestDropMispredicted(t *testing.T) {
 	}
 }
 
+// Previsione sbagliata: le varianti scelte per i task a valle del ChoiceTask
+// non valgono più (il join si ripianifica e può ricevere la funzione
+// originale); quelle dei task già eseguiti restano. Workflow:
+// X -> Scelta[A1 -> A2 | B1 -> A2], con A2 join dei due rami.
+func TestDropMispredictedVariants(t *testing.T) {
+	w, cid := choiceTestWorkflow(t)
+	if err := w.Tasks["B1"].(*FunctionTask).SetNext(w.Tasks["A2"]); err != nil {
+		t.Fatal(err)
+	}
+	policy := choiceTestPolicy(choiceStrategyMostProbable)
+	placement := map[TaskId]*elEstimate{"X": {}, "A1": {}, "A2": {}}
+	visited := map[TaskId]bool{"X": true, cid: true, "A1": true, "A2": true}
+	extras := newPlanExtras()
+	extras.predicted[cid] = elPrediction{alt: "A1", prob: 0.5, source: branchSourceUniform}
+	r := &Request{Id: "rq1", W: w, Variants: map[TaskId]string{"X": "f_v", "A1": "f_v", "A2": "f_v"}}
+
+	// ramo previsto preso: le varianti non cambiano
+	p := newTestProgress(w)
+	p.Status["X"], p.Status[cid], p.Status["B1"] = Executed, Executed, Skipped
+	policy.dropMispredicted(r, p, placement, visited, extras)
+	if len(r.Variants) != 3 {
+		t.Fatalf("previsione giusta: varianti modificate, ottenuto %v", r.Variants)
+	}
+
+	// ramo non previsto preso: resta solo la variante di X, già eseguito
+	p = newTestProgress(w)
+	p.Status["X"], p.Status[cid], p.Status["A1"] = Executed, Executed, Skipped
+	_, _, _, wrong := policy.dropMispredicted(r, p, placement, visited, extras)
+	if len(wrong) != 1 {
+		t.Fatalf("attesa una previsione sbagliata, ottenuto %v", wrong)
+	}
+	if len(r.Variants) != 1 || r.Variants["X"] != "f_v" {
+		t.Errorf("attesa solo la variante di X, ottenuto %v", r.Variants)
+	}
+}
+
 // Il ramo preso si ricava dallo stato finale della richiesta.
 func TestTakenBranches(t *testing.T) {
 	w, cid := choiceTestWorkflow(t)
