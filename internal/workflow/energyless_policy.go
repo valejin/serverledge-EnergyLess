@@ -604,6 +604,15 @@
 //     i task: in car-detection (7 task, solo DetectCar con variante) MobileNet
 //     (0.75) veniva scelto solo con soglia 0.3; ora con N_tot = 1 il vincolo
 //     di DetectCar coincide con la soglia.
+//  41. [27/12] Consuntivo con i trasferimenti: energia_reale, co2_reale e
+//     costo_reale di logRequestSummary comprendono anche i trasferimenti di
+//     dati tra i nodi (prima solo l'esecuzione: trascurabili con output di
+//     pochi byte, non con le immagini). elEstimate conserva la parte di
+//     trasferimento della stima (transferJoules, transferCarbonG,
+//     transferCost) e realTaskUsage la somma all'esecuzione misurata. I byte
+//     sono quelli del piano: parametri della richiesta e dimensione media
+//     misurata degli output. La riga riporta a parte energia_trasferimento e
+//     co2_trasferimento. Le scelte della policy non cambiano.
 package workflow
 
 import (
@@ -868,7 +877,13 @@ type elEstimate struct {
 	cost           float64       // Z^f = CC^f + CT^f + CS^f, Eq. 13+14+15
 	// memoryGB: memoria della funzione/variante valutata, in GB. [punto 37]
 	// Il costo di esecuzione è region.cost ($/GB-s) × memoryGB × tempo.
-	memoryGB  float64
+	memoryGB float64
+	// [punto 41] Parte di energyJoules, carbonGrams e cost dovuta ai
+	// trasferimenti di dati del task, per il consuntivo (realTaskUsage).
+	transferJoules  float64
+	transferCarbonG float64
+	transferCost    float64
+
 	accuracy  float64 // ∈[0,1], [NUOVO 30/10] accuratezza della funzione/variante scelta rispetto a quella richiesta dal task: 1.0 per la funzione del task, Function.Utility per una variante sostituta (vedi selectBest)
 	objective float64 // somma pesata normalizzata, Eq. 22
 	// timeSource: da dove viene il tempo di esecuzione stimato — "misura"
@@ -2298,13 +2313,15 @@ func (policy *EnergyLessPolicy) RequestCompleted(r *Request, err error) {
 // la stima del piano con l'esecuzione reale (ExecReport):
 //   - tempo: somma delle durate di esecuzione (Duration) dei task e tempo di
 //     risposta della richiesta;
-//   - energia di calcolo: potenza di un core del nodo scelto × durata reale
-//     (stesso modello della policy, punto 22);
-//   - CO2: energia reale × intensità di carbonio del nodo;
-//   - costo: costo della regione × durata reale (Eq. 13).
+//   - energia: potenza di un core del nodo scelto × durata reale (stesso
+//     modello della policy, punto 22) più trasferimenti (punto 41);
+//   - CO2: energia di calcolo reale × intensità di carbonio del nodo, più CO2
+//     dei trasferimenti;
+//   - costo: costo della regione × memoria × durata reale (punto 37), più
+//     costo di trasferimento.
 //
-// I valori stimati sono quelli del piano (comprendono anche i trasferimenti,
-// qui trascurabili: output di pochi byte e costo di trasferimento 0).
+// energia_trasferimento e co2_trasferimento sono la parte dei valori reali
+// dovuta ai trasferimenti (punto 41).
 func (policy *EnergyLessPolicy) logRequestSummary(r *Request, placement map[TaskId]*elEstimate, accuracy, respT float64) {
 	ids := make([]TaskId, 0, len(placement))
 	for tid := range placement {
@@ -2316,6 +2333,7 @@ func (policy *EnergyLessPolicy) logRequestSummary(r *Request, placement map[Task
 
 	var estTime, estEnergy, estCO2, estCost float64
 	var realTime, realEnergy, realCO2, realCost float64
+	var transferEnergy, transferCO2 float64 // [punto 41]
 	variants := make([]string, 0, len(ids))
 	missing := 0
 	for _, tid := range ids {
@@ -2331,11 +2349,13 @@ func (policy *EnergyLessPolicy) logRequestSummary(r *Request, placement map[Task
 			missing++
 			continue
 		}
-		energy := corePowerW(est.candidate) * rep.Duration
+		energy, carbon, cost := realTaskUsage(est, rep.Duration) // [punto 41]
 		realTime += rep.Duration
 		realEnergy += energy
-		realCO2 += (energy / 3.6e6) * est.candidate.co2Intensity
-		realCost += executionCost(est.candidate.area, est.memoryGB, rep.Duration) // [punto 37]
+		realCO2 += carbon
+		realCost += cost
+		transferEnergy += est.transferJoules
+		transferCO2 += est.transferCarbonG
 	}
 
 	beta := policy.accuracy.beta
@@ -2352,10 +2372,22 @@ func (policy *EnergyLessPolicy) logRequestSummary(r *Request, placement map[Task
 		note = fmt.Sprintf(" | report_mancanti=%d", missing)
 	}
 	log.Printf("EnergyLess: consuntivo richiesta %s | workflow=%s strategia=%s beta=%.3f gamma=%.2f soglia=%.3f | accuratezza=%.4f | "+
-		"tempo_task_stimato=%.3f tempo_task_reale=%.3f risposta=%.3f | energia_stimata=%.2f energia_reale=%.2f | "+
-		"co2_stimata=%.6g co2_reale=%.6g | costo_stimato=%.6g costo_reale=%.6g | varianti=%s%s",
+		"tempo_task_stimato=%.3f tempo_task_reale=%.3f risposta=%.3f | energia_stimata=%.4f energia_reale=%.4f energia_trasferimento=%.4f | "+
+		"co2_stimata=%.6g co2_reale=%.6g co2_trasferimento=%.6g | costo_stimato=%.6g costo_reale=%.6g | varianti=%s%s",
 		r.Id, r.W.Name, policy.accuracy.strategy, beta, gamma, policy.minAccuracyThreshold(r), accuracy,
-		estTime, realTime, respT, estEnergy, realEnergy, estCO2, realCO2, estCost, realCost, strings.Join(variants, ","), note)
+		estTime, realTime, respT, estEnergy, realEnergy, transferEnergy, estCO2, realCO2, transferCO2, estCost, realCost, strings.Join(variants, ","), note)
+}
+
+// realTaskUsage è il consumo a consuntivo di un task (punto 41): esecuzione
+// misurata (durationSec sul nodo scelto, stesso modello della stima) più i
+// trasferimenti di dati previsti dal piano per quel task. Un task senza
+// trasferimenti (input già sul nodo) ha solo la parte di esecuzione.
+func realTaskUsage(est *elEstimate, durationSec float64) (energyJ, carbonG, cost float64) {
+	execJ := energyJoules(est.candidate, durationSec)
+	energyJ = execJ + est.transferJoules
+	carbonG = (execJ/3.6e6)*est.candidate.co2Intensity + est.transferCarbonG
+	cost = executionCost(est.candidate.area, est.memoryGB, durationSec) + est.transferCost
+	return energyJ, carbonG, cost
 }
 
 // Stats restituisce i contatori delle richieste dall'avvio del nodo (punto
@@ -3228,16 +3260,19 @@ func (policy *EnergyLessPolicy) estimateOnCandidate(rm metrics.RetrievedMetrics,
 	cost := executionCost(c.area, memGB, execTime) + tr.cost // Eq. 13 (ΔC_i · ψ_i^f) + Eq. 14; niente CS^f (punto 23)
 
 	return execTime, &elEstimate{
-		candidate:      c,
-		functionName:   metricName,
-		completionTime: completion,
-		energyJoules:   energyJ,
-		carbonGrams:    carbonG,
-		cost:           cost,
-		memoryGB:       memGB,
-		timeSource:     timeSource,
-		waitSec:        waitSec,
-		penaltySec:     penaltySec,
+		candidate:       c,
+		functionName:    metricName,
+		completionTime:  completion,
+		energyJoules:    energyJ,
+		carbonGrams:     carbonG,
+		cost:            cost,
+		memoryGB:        memGB,
+		transferJoules:  tr.energyJ,
+		transferCarbonG: tr.carbonG,
+		transferCost:    tr.cost,
+		timeSource:      timeSource,
+		waitSec:         waitSec,
+		penaltySec:      penaltySec,
 	}, true
 }
 
