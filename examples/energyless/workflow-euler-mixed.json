@@ -1,0 +1,9 @@
+{
+  "Comment": "Euler1 su B, Big obbligato su A (memoria), Euler3 su B: tratte B->A, A->B e ritorno. Serve un vicino con container.pool.memory: 512.",
+  "StartAt": "Euler1",
+  "States": {
+    "Euler1": { "Type": "Task", "Resource": "euler_standard", "Next": "Big" },
+    "Big":    { "Type": "Task", "Resource": "euler_big",      "Next": "Euler3" },
+    "Euler3": { "Type": "Task", "Resource": "euler_standard", "End": true }
+  }
+}

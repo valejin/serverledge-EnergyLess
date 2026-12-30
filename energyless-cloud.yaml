@@ -8,10 +8,10 @@ regions.file.path: "./examples/energyless/regions-edge-cloud.yaml"
 scheduler.policy: localonly
 container.pool.memory: 8192
 
-consumption.processing.power: 400.0
-consumption.idle.power: 150.0
-consumption.energy.tx: 5120.0
-consumption.energy.rx: 3072.0
+consumption.processing.power: 414.0
+consumption.idle.power: 120.0
+consumption.energy.tx: 100.0
+consumption.energy.rx: 100.0
 
 metrics.enabled: true
 metrics.prometheus.host: 127.0.0.1

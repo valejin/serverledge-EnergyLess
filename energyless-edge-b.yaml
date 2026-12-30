@@ -1,0 +1,30 @@
+# Nodo edge B (vicino di A), stessa regione ROME e quindi stessa traccia CO2.
+api.port: 1324
+registry.udp.port: 9877
+registry.area: "ROME"
+registry.remote.area: "cloud_region_a"
+regions.file.path: "./examples/energyless/regions-edge-cloud.yaml"
+
+consumption.processing.power: 60.0
+consumption.idle.power: 15.0
+consumption.energy.tx: 24.0
+consumption.energy.rx: 24.0
+
+metrics.enabled: true
+metrics.prometheus.host: 127.0.0.1
+metrics.prometheus.port: 9090
+metrics.prometheus.pushgateway.host: 127.0.0.1
+metrics.prometheus.pushgateway.port: 9091
+metrics.retriever.interval: 15
+
+workflow.offloading.policy: energyless
+workflow.offloading.policy.energyless.config.path: examples/energyless/energyless-config.yaml
+workflow.offloading.policy.region.cost:
+  rome: 0.0
+  cloud_region_a: 0.00003
+container.pool.memory: 4096
+
+registry.node.id: "edge-b"
+
+# come n2-standard-2 su GCP: 2 core da 30 W
+container.pool.cpus: 2

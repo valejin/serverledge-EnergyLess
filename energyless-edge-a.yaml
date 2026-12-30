@@ -1,0 +1,52 @@
+# Nodo edge A (origine delle richieste), regione ROME.
+api.port: 1323
+registry.udp.port: 9876
+registry.area: "ROME"
+registry.node.id: "edge-a"
+registry.remote.area: "cloud_region_a"     # target cloud per l'offloading verticale
+registry.remote.areas: ["cloud_region_a", "cloud_region_b"]
+regions.file.path: "./examples/energyless/regions-edge-cloud.yaml"
+
+container.pool.memory: 4096
+
+consumption.processing.power: 60.0
+consumption.idle.power: 15.0
+consumption.energy.tx: 24.0
+consumption.energy.rx: 24.0
+
+metrics.enabled: true
+metrics.prometheus.host: 127.0.0.1
+metrics.prometheus.port: 9090
+metrics.prometheus.pushgateway.host: 127.0.0.1
+metrics.prometheus.pushgateway.port: 9091
+metrics.retriever.interval: 15
+
+workflow.offloading.policy: energyless
+workflow.offloading.policy.energyless.config.path: examples/energyless/energyless-config.yaml
+
+# [punto 37] Prezzo in $/GB-s come nel paper FGCS: costo = prezzo x memoria (GB) x tempo (s).
+# Edge 0; cloud_region_a usa il trace FR (green) -> 0.00003 $/GB-s.
+workflow.offloading.policy.region.cost:
+  rome: 0.0
+  cloud_region_a: 0.00001      # PL, brown
+  cloud_region_b: 0.00003      # FR, green
+
+# Rete simulata verso ciascun cloud (punto 38). Su GCP si sostituiscono con
+# i valori misurati: banda con iperf3, latenza con ping (RTT/2).
+workflow.offloading.policy.energyless.cloud.bandwidth:   # Mbps
+  cloud_region_a: 400          # vicino
+  cloud_region_b: 100          # lontano
+workflow.offloading.policy.energyless.cloud.latency:     # ms
+  cloud_region_a: 15
+  cloud_region_b: 50
+
+# Pesi della funzione obiettivo (somma 1). Per la prova delle strategie di
+# accuratezza restano fissi in tutte le sessioni.
+workflow.offloading.policy.energyless.weight.time: 0.25
+workflow.offloading.policy.energyless.weight.energy: 0.25
+workflow.offloading.policy.energyless.weight.carbon: 0.25
+workflow.offloading.policy.energyless.weight.cost: 0.25
+
+
+# come n2-standard-2 su GCP: 2 core da 30 W
+container.pool.cpus: 2

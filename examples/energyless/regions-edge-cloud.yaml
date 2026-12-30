@@ -1,0 +1,32 @@
+# Tre regioni per la prova locale con due cloud (punto 38):
+#   ROME            - i due nodi edge A e B: traccia PL (alta intensità)
+#   cloud_region_a  - cloud "lontano ma pulito": traccia FR (bassa intensità)
+#   cloud_region_b  - cloud "vicino ma sporco": traccia PL (alta intensità)
+# Su GCP: cloud_region_a = us-east4 (Virginia, trace FR),
+#         cloud_region_b = europe-central2 (Varsavia, trace PL).
+# Ogni nodo legge la traccia della propria registry.area; i nodi non devono
+# avere co2.trace.file nella loro config, altrimenti quella ha la precedenza.
+regions:
+  - name: ROME
+    co2.traces.file: ./co2_traces/IT-CNO_2023_hourly.csv
+  - name: cloud_region_a
+    co2.traces.file: ./co2_traces/PL_2023_hourly.csv
+    # Potenze del cloud usate da EnergyLess per stimare il candidato CLOUD:<area>
+    # (potenza di un core = processing.power / cloud.cores del file della policy).
+    consumption.processing.power: 414.0
+    consumption.idle.power: 120.0
+    consumption.energy.tx: 100.0
+    consumption.energy.rx: 100.0
+  - name: cloud_region_b
+    co2.traces.file: ./co2_traces/FR_2023_hourly.csv
+    # Stesse potenze del cloud A: in locale i due cloud differiscono solo per
+    # CO2 (qui), latenza e banda (nel file del nodo edge A).
+    consumption.processing.power: 414.0
+    consumption.idle.power: 120.0
+    consumption.energy.tx: 400.0
+    consumption.energy.rx: 400.0
+# Una riga della traccia ogni ora reale: durante le sessioni l'intensità resta
+# quasi costante, così le configurazioni si confrontano a parità di CO2.
+poll.interval.sec: 3600
+header.timestamp: "Datetime (UTC)"
+header.intensity: "Carbon Intensity gCO₂eq/kWh (direct)"

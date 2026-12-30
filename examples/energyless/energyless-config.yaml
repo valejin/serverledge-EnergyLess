@@ -48,7 +48,7 @@ tuning.file: "examples/energyless/tuning-energyless.yaml"
 # edge il numero di core è pool.cpus (locale) o TotalCPU dell'heartbeat
 # (vicini); il cloud non lo comunica, quindi si indica qui. Default 1
 # (potenza del nodo intera per funzione). Valore > 0.
-cloud.cores: 40
+cloud.cores: 8
 
 # Costo di trasferimento dei dati (Eq. 14), per byte e per tratta. I dati
 # passano direttamente tra nodi (nella richiesta HTTP di offloading e nella

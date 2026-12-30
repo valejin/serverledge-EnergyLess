@@ -1,0 +1,27 @@
+{
+  "Comment": "Fork-join per EnergyLessPolicy (punto 24): Euler1, poi due rami in parallelo (RamoA1 -> RamoA2 | RamoBig), poi Join. Con il nodo vicino a 512 MB di pool, RamoBig (euler_big, 600 MB) puo' girare solo sull'origine.",
+  "StartAt": "Euler1",
+  "States": {
+    "Euler1": { "Type": "Task", "Resource": "euler_standard", "Next": "Fork" },
+    "Fork": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "RamoA1",
+          "States": {
+            "RamoA1": { "Type": "Task", "Resource": "euler_standard", "Next": "RamoA2" },
+            "RamoA2": { "Type": "Task", "Resource": "euler_standard", "End": true }
+          }
+        },
+        {
+          "StartAt": "RamoBig",
+          "States": {
+            "RamoBig": { "Type": "Task", "Resource": "euler_big", "End": true }
+          }
+        }
+      ],
+      "Next": "Join"
+    },
+    "Join": { "Type": "Task", "Resource": "euler_standard", "End": true }
+  }
+}

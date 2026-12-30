@@ -1,0 +1,17 @@
+{
+  "Comment": "Choice per EnergyLessPolicy (punto 27): Euler1, poi un ChoiceTask che, essendo result una stringa, sceglie sempre il ramo lungo (Lungo1 -> Lungo2); il ramo Corto1 resta Skipped. I task del ramo scelto vanno pianificati dopo l'esecuzione del ChoiceTask.",
+  "StartAt": "Euler1",
+  "States": {
+    "Euler1": { "Type": "Task", "Resource": "euler_standard", "Next": "Scelta" },
+    "Scelta": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.result", "IsString": true, "Next": "Lungo1" }
+      ],
+      "Default": "Corto1"
+    },
+    "Lungo1": { "Type": "Task", "Resource": "euler_standard", "Next": "Lungo2" },
+    "Lungo2": { "Type": "Task", "Resource": "euler_standard", "End": true },
+    "Corto1": { "Type": "Task", "Resource": "euler_standard", "End": true }
+  }
+}

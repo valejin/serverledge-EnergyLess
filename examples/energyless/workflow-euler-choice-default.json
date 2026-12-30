@@ -1,0 +1,18 @@
+{
+  "Comment": "Choice per il piano unico di EnergyLessPolicy (punto 36): Euler1, poi un ChoiceTask il cui primo ramo (Lungo1 -> Lungo2) non viene MAI preso (result è una stringa, non un numero): si va sempre nel ramo Default (Corto1 -> Corto2). Senza storico i rami sono equiprobabili e il piano prevede il primo (Lungo1): la prima richiesta sbaglia la previsione e ripianifica dal ramo preso; dalla seconda lo storico prevede Corto1 e il piano unico è giusto.",
+  "StartAt": "Euler1",
+  "States": {
+    "Euler1": { "Type": "Task", "Resource": "euler_standard", "Next": "Scelta" },
+    "Scelta": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.result", "IsNumeric": true, "Next": "Lungo1" }
+      ],
+      "Default": "Corto1"
+    },
+    "Lungo1": { "Type": "Task", "Resource": "euler_standard", "Next": "Lungo2" },
+    "Lungo2": { "Type": "Task", "Resource": "euler_standard", "End": true },
+    "Corto1": { "Type": "Task", "Resource": "euler_standard", "Next": "Corto2" },
+    "Corto2": { "Type": "Task", "Resource": "euler_standard", "End": true }
+  }
+}

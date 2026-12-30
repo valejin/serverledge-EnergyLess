@@ -1,0 +1,35 @@
+{
+  "Comment": "Fork con un ChoiceTask in un ramo e l'altro ramo PIU' LENTO (tre task in catena), per verificare che il Join stimato nella ripianificazione dopo la Scelta parta alla fine del ramo lento (RamoW3) e non alla fine del ramo scelto (RamoY). result e' sempre una stringa, quindi viene scelto RamoY.",
+  "StartAt": "Euler1",
+  "States": {
+    "Euler1": { "Type": "Task", "Resource": "euler_standard", "Next": "Fork" },
+    "Fork": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "RamoX",
+          "States": {
+            "RamoX": { "Type": "Task", "Resource": "euler_standard", "Next": "Scelta" },
+            "Scelta": {
+              "Type": "Choice",
+              "Choices": [ { "Variable": "$.result", "IsString": true, "Next": "RamoY" } ],
+              "Default": "RamoZ"
+            },
+            "RamoY": { "Type": "Task", "Resource": "euler_standard", "End": true },
+            "RamoZ": { "Type": "Task", "Resource": "euler_standard", "End": true }
+          }
+        },
+        {
+          "StartAt": "RamoW1",
+          "States": {
+            "RamoW1": { "Type": "Task", "Resource": "euler_big", "Next": "RamoW2" },
+            "RamoW2": { "Type": "Task", "Resource": "euler_big", "Next": "RamoW3" },
+            "RamoW3": { "Type": "Task", "Resource": "euler_big", "End": true }
+          }
+        }
+      ],
+      "Next": "Join"
+    },
+    "Join": { "Type": "Task", "Resource": "euler_standard", "End": true }
+  }
+}
