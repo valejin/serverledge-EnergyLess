@@ -1,0 +1,48 @@
+{
+  "_nota": "Piano per scripts/el-exp.py sweep: confronto delle strategie del vincolo di accuratezza su eurosat, che ha due task con varianti in sequenza (con un solo task con varianti, come in person_detection e car_detection_variants, le tre strategie coincidono).",
+  "defaults": {
+    "workflows": [
+      "eurosat"
+    ],
+    "thresholds": [
+      1.0,
+      0.9,
+      0.8,
+      0.7,
+      0.6,
+      0.5
+    ],
+    "repeat": 6,
+    "warmup_rounds": 2,
+    "wait_metrics_s": 40,
+    "set": {
+      "weight.time": 0.25,
+      "weight.energy": 0.25,
+      "weight.carbon": 0.25,
+      "weight.cost": 0.25
+    }
+  },
+  "runs": [
+    {
+      "label": "greedy",
+      "set": {
+        "accuracy.strategy": "greedy"
+      }
+    },
+    {
+      "label": "corretto-b0.2",
+      "set": {
+        "accuracy.strategy": "corrected",
+        "accuracy.correction.beta": 0.2,
+        "accuracy.correction.gamma": 1.0
+      }
+    },
+    {
+      "label": "budget-g1",
+      "set": {
+        "accuracy.strategy": "budget",
+        "accuracy.budget.gamma": 1.0
+      }
+    }
+  ]
+}

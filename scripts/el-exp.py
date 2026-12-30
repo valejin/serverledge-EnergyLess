@@ -56,10 +56,10 @@ CSV_FIELDS = [
     "time", "label", "workflow", "threshold", "rep", "http", "client_s", "request",
     "strategy", "beta", "gamma", "w_time", "w_energy", "w_carbon", "w_cost",
     "soglia", "accuratezza", "tempo_task_stimato", "tempo_task_reale", "risposta",
-    "energia_stimata", "energia_reale", "co2_stimata", "co2_reale",
+    "energia_stimata", "energia_reale", "energia_trasferimento", "co2_stimata", "co2_reale", "co2_trasferimento",
     "costo_stimato", "costo_reale", "varianti", "nodi", "error",
 ]
-METRICS = ["risposta", "energia_reale", "co2_reale", "costo_reale", "accuratezza", "client_s"]
+METRICS = ["risposta", "energia_reale", "energia_trasferimento", "co2_reale", "costo_reale", "accuratezza", "client_s"]
 
 
 # --------------------------------------------------------------------------- utilità
@@ -78,18 +78,29 @@ def load_workflows(path):
     return {k: v for k, v in wfs.items() if not k.startswith("_")}
 
 
+def _params(spec, key):
+    """Parametri in spec[key], oppure nel file spec[key + '_file'] (letto solo
+    quando serve); None se non c'è nessuno dei due."""
+    if key not in spec and key + "_file" in spec:
+        path = os.path.expanduser(spec[key + "_file"])
+        if not os.path.exists(path):
+            sys.exit(f"file dei parametri non trovato: {path}")
+        with open(path) as pf:
+            spec[key] = json.load(pf)
+    return spec.get(key)
+
+
 def params_of(spec):
-    """Parametri di invocazione; params_file si legge solo quando serve."""
-    if "params" not in spec:
-        if "params_file" in spec:
-            path = os.path.expanduser(spec["params_file"])
-            if not os.path.exists(path):
-                sys.exit(f"file dei parametri non trovato: {path}")
-            with open(path) as pf:
-                spec["params"] = json.load(pf)
-        else:
-            spec["params"] = {}
-    return spec["params"]
+    """Parametri di invocazione del workflow."""
+    return _params(spec, "params") or {}
+
+
+def direct_params_of(spec):
+    """Parametri delle direct_functions: direct_params (o direct_params_file)
+    se il task con varianti non è il primo e riceve l'output dei precedenti;
+    altrimenti gli stessi del workflow."""
+    direct = _params(spec, "direct_params")
+    return params_of(spec) if direct is None else direct
 
 
 def post(hostport, path, body, timeout):
@@ -174,7 +185,7 @@ def parse_settings(items):
 
 def restart_nodes(cmd, origin):
     log(f"== riavvio dei nodi: {cmd}")
-    subprocess.run(cmd, shell=True, cwd=REPO, check=True,
+    subprocess.run(os.path.expanduser(cmd), shell=True, cwd=REPO, check=True,
                    stdout=subprocess.DEVNULL if not os.environ.get("EL_VERBOSE") else None)
     if not wait_ready(origin):
         sys.exit(f"il nodo di origine {origin} non risponde dopo il riavvio")
@@ -198,7 +209,29 @@ def parse_summary(rest):
     return vals
 
 
+SSH_OPTS = os.environ.get("EL_SSH_OPTS", "-o StrictHostKeyChecking=no -o LogLevel=ERROR")
+
+
+def _remote(path):
+    """'ssh:utente@host:/percorso' -> (utente@host, /percorso); altrimenti None."""
+    if path.startswith("ssh:"):
+        host, _, rpath = path[4:].partition(":")
+        return host, rpath
+    return None
+
+
+def _ssh(host, cmd):
+    r = subprocess.run(f"ssh {SSH_OPTS} {host} {cmd}", shell=True, capture_output=True, text=True, errors="replace")
+    return r.stdout if r.returncode == 0 else ""
+
+
 def read_new_lines(path, offset):
+    """Testo del log dopo offset. Il log può essere locale o su un'altra VM
+    (EL_ORIGIN_LOG=ssh:utente@host:/percorso, come sul client GCP)."""
+    rem = _remote(path)
+    if rem:
+        data = _ssh(rem[0], f"tail -c +{offset + 1} {rem[1]}")
+        return data, offset + len(data.encode())
     try:
         with open(path, errors="replace") as fh:
             fh.seek(offset)
@@ -209,6 +242,10 @@ def read_new_lines(path, offset):
 
 
 def log_size(path):
+    rem = _remote(path)
+    if rem:
+        out = _ssh(rem[0], f"stat -c %s {rem[1]}").strip()
+        return int(out) if out.isdigit() else 0
     try:
         return os.path.getsize(path)
     except OSError:
@@ -245,6 +282,7 @@ def cmd_warmup(args, wfs=None):
     for wf in args.workflow:
         spec = wfs[wf]
         params = params_of(spec)
+        direct_params = direct_params_of(spec)
         group = max(1, int(spec.get("branches", 1)))
         fns = spec["direct_functions"]
         for node in args.nodes.split(","):
@@ -255,7 +293,7 @@ def cmd_warmup(args, wfs=None):
                 for i in range(0, len(fns), group):
                     batch = fns[i:i + group]
                     with ThreadPoolExecutor(max_workers=len(batch)) as ex:
-                        results = list(ex.map(lambda fn: (fn, *invoke_function(node, fn, params)), batch))
+                        results = list(ex.map(lambda fn: (fn, *invoke_function(node, fn, direct_params)), batch))
                     for fn, code, text, dt in results:
                         log(f"   giro {r + 1} {fn:22s} HTTP {code} {dt:6.2f} s" + ("" if code == 200 else f"  {text[:150]}"))
     if args.wait_metrics:
@@ -264,7 +302,14 @@ def cmd_warmup(args, wfs=None):
 
 
 def save_node_logs(pattern, dest_dir, tag):
-    """Copia i log dei nodi (prima di un riavvio, che li riscrive)."""
+    """Copia i log dei nodi (prima di un riavvio, che li riscrive). pattern è
+    un glob di file locali, oppure 'cmd:<comando>': il comando riceve cartella
+    ed etichetta e copia i log da sé (sul client GCP: collect-logs.sh)."""
+    if pattern.startswith("cmd:"):
+        os.makedirs(dest_dir, exist_ok=True)
+        subprocess.run(f"{os.path.expanduser(pattern[4:])} {dest_dir} {tag}", shell=True)
+        log(f"== log dei nodi copiati in {dest_dir} ({tag}-*)")
+        return
     files = glob.glob(pattern)
     if not files:
         return
@@ -327,6 +372,7 @@ def run_one(args, wfs, workflow, thresholds, repeat, label, writer):
             writer.writerow(row)
             log(f"   {label} {workflow} soglia={thr} #{rep}: HTTP {code} "
                 f"acc={row.get('accuratezza', '-')} risp={row.get('risposta', '-')} E={row.get('energia_reale', '-')}"
+                f" (trasf {row.get('energia_trasferimento', '-')})"
                 + (f"  [{row['error']}]" if row.get("error") else ""))
             time.sleep(args.pause)
 
@@ -334,6 +380,10 @@ def run_one(args, wfs, workflow, thresholds, repeat, label, writer):
 def open_csv(path):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     new = not os.path.exists(path) or os.path.getsize(path) == 0
+    if not new:
+        with open(path, newline="") as old:
+            if next(csv.reader(old), []) != CSV_FIELDS:
+                sys.exit(f"{path} ha colonne diverse (versione precedente di el-exp.py): usa un altro file con --out")
     fh = open(path, "a", newline="")
     w = csv.DictWriter(fh, fieldnames=CSV_FIELDS, extrasaction="ignore")
     if new:
@@ -438,11 +488,12 @@ def summarize(paths, skip_first, out):
                     varianti[item.split(":", 1)[1]] = varianti.get(item.split(":", 1)[1], 0) + 1
         rec["varianti_usate"] = " ".join(f"{k}x{v}" for k, v in sorted(varianti.items()))
         table.append(rec)
-    print(f"\n| workflow | etichetta | soglia | n | risposta (s) | energia (J) | CO2 (g) | costo ($) | accuratezza | sotto soglia | falliti |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    print(f"\n| workflow | etichetta | soglia | n | risposta (s) | energia (J) | di cui trasferimenti (J) | CO2 (g) | costo ($) | accuratezza | sotto soglia | falliti |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for t in table:
         print(f"| {t['workflow']} | {t['label']} | {t['threshold']:.2f} | {t['n']} "
               f"| {t['risposta']:.3f} ± {t['risposta_ci95']:.3f} | {t['energia_reale']:.2f} ± {t['energia_reale_ci95']:.2f} "
+              f"| {t['energia_trasferimento']:.2f} "
               f"| {t['co2_reale']:.6f} | {t['costo_reale']:.2e} | {t['accuratezza']:.3f} | {t['sotto_soglia']} | {t['falliti']} |")
     if out:
         with open(out, "w", newline="") as fh:
@@ -499,7 +550,7 @@ def main():
     p.add_argument("--no-summary", action="store_true")
     p.set_defaults(func=cmd_sweep)
 
-    p = sub.add_parser("summary", help="medie e IC 95% dai CSV")
+    p = sub.add_parser("summary", help="medie e IC 95%% dai CSV")
     p.add_argument("csv", nargs="+")
     p.add_argument("--skip-first", type=int, default=1, help="ripetizioni iniziali da scartare per soglia")
     p.add_argument("--out", help="salva il riepilogo anche in CSV")

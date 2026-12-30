@@ -1,0 +1,30 @@
+{
+  "StartAt": "ImageLoading",
+  "States": {
+    "ImageLoading": {
+      "Type": "Task",
+      "Resource": "eoImageLoading",
+      "Next": "LandCoverClassification"
+    },
+    "LandCoverClassification": {
+      "Type": "Task",
+      "Resource": "eoLandCover",
+      "Next": "TextureAnalysis"
+    },
+    "TextureAnalysis": {
+      "Type": "Task",
+      "Resource": "eoTexture",
+      "Next": "ConfidenceProcessing"
+    },
+    "ConfidenceProcessing": {
+      "Type": "Task",
+      "Resource": "eoConfidence",
+      "Next": "ResultFormatting"
+    },
+    "ResultFormatting": {
+      "Type": "Task",
+      "Resource": "eoResult",
+      "End": true
+    }
+  }
+}

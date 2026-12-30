@@ -1,0 +1,21 @@
+{
+  "Comment": "person-detection (Cecilia Calavaro): pd-mobilenet (MobileNet-SSD 300x300) ha le varianti 256x256 e 160x160. Nomi con prefisso pd- per non sovrascrivere resize e crop di car-detection.",
+  "StartAt": "Resize",
+  "States": {
+    "Resize": {
+      "Type": "Task",
+      "Resource": "pd-resize",
+      "Next": "Detection"
+    },
+    "Detection": {
+      "Type": "Task",
+      "Resource": "pd-mobilenet",
+      "Next": "Crop"
+    },
+    "Crop": {
+      "Type": "Task",
+      "Resource": "pd-crop",
+      "End": true
+    }
+  }
+}

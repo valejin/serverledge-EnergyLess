@@ -1,5 +1,5 @@
 {
-  "_nota": "Descrizione dei workflow per scripts/el-exp.py. params: parametri di invocazione (oppure params_file con un JSON). direct_functions: funzioni da invocare direttamente in warmup (di solito le varianti, che il workflow invocato senza offloading non esegue). branches: quanti rami paralleli ha il workflow; in warmup le funzioni dirette si chiamano a gruppi di branches in parallelo, come girano nel workflow. Per un nuovo workflow (per esempio quello di Cecilia) basta aggiungere una voce.",
+  "_nota": "Descrizione dei workflow per scripts/el-exp.py. params: parametri di invocazione (oppure params_file con un JSON). direct_functions: funzioni da invocare direttamente in warmup (di solito le varianti, che il workflow invocato senza offloading non esegue). direct_params (o direct_params_file): parametri delle direct_functions quando sono diversi da quelli del workflow, cioè quando il task con varianti riceve l'output di un task precedente. branches: quanti rami paralleli ha il workflow; in warmup le funzioni dirette si chiamano a gruppi di branches in parallelo, come girano nel workflow. Per un nuovo workflow (per esempio quello di Cecilia) basta aggiungere una voce.",
   "car_detection_variants": {
     "params_file": "~/tesi/serverledge-deployment/workflows/car-detection/input.json",
     "direct_functions": [
@@ -36,5 +36,25 @@
       "prime-finder-js"
     ],
     "branches": 5
+  },
+  "person_detection": {
+    "params_file": "~/tesi/serverledge-EnergyLess/examples/energyless/cecilia/input-person.json",
+    "direct_params_file": "~/tesi/serverledge-EnergyLess/examples/energyless/cecilia/direct-person.json",
+    "direct_functions": [
+      "pd-mobilenet-256",
+      "pd-mobilenet-160"
+    ],
+    "branches": 1
+  },
+  "eurosat": {
+    "params_file": "~/tesi/serverledge-EnergyLess/examples/energyless/cecilia/input-eurosat.json",
+    "direct_params_file": "~/tesi/serverledge-EnergyLess/examples/energyless/cecilia/direct-eurosat.json",
+    "direct_functions": [
+      "eoLandCover_resnet18_160",
+      "eoLandCover_resnet18_112",
+      "eoTexture_8",
+      "eoTexture_4"
+    ],
+    "branches": 1
   }
 }

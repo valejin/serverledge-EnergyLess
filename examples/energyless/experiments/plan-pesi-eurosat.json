@@ -1,0 +1,66 @@
+{
+  "_nota": "Piano per scripts/el-exp.py sweep: eurosat con i 4 profili di pesi del documento condiviso, più solo-co2 (verifica: deve scegliere la regione con meno CO2). Strategia budget, gamma 1.",
+  "defaults": {
+    "workflows": [
+      "eurosat"
+    ],
+    "thresholds": [
+      1.0,
+      0.8
+    ],
+    "repeat": 4,
+    "warmup_rounds": 2,
+    "wait_metrics_s": 40,
+    "set": {
+      "accuracy.strategy": "budget",
+      "accuracy.budget.gamma": 1.0
+    }
+  },
+  "runs": [
+    {
+      "label": "bilanciato",
+      "set": {
+        "weight.time": 0.25,
+        "weight.energy": 0.25,
+        "weight.carbon": 0.25,
+        "weight.cost": 0.25
+      }
+    },
+    {
+      "label": "energia",
+      "set": {
+        "weight.time": 0.1,
+        "weight.energy": 0.7,
+        "weight.carbon": 0.1,
+        "weight.cost": 0.1
+      }
+    },
+    {
+      "label": "co2",
+      "set": {
+        "weight.time": 0.1,
+        "weight.energy": 0.1,
+        "weight.carbon": 0.7,
+        "weight.cost": 0.1
+      }
+    },
+    {
+      "label": "tempo",
+      "set": {
+        "weight.time": 0.7,
+        "weight.energy": 0.1,
+        "weight.carbon": 0.1,
+        "weight.cost": 0.1
+      }
+    },
+    {
+      "label": "solo-co2",
+      "set": {
+        "weight.time": 0,
+        "weight.energy": 0,
+        "weight.carbon": 1,
+        "weight.cost": 0
+      }
+    }
+  ]
+}
