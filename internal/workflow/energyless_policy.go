@@ -613,6 +613,11 @@
 //     sono quelli del piano: parametri della richiesta e dimensione media
 //     misurata degli output. La riga riporta a parte energia_trasferimento e
 //     co2_trasferimento. Le scelte della policy non cambiano.
+//  42. [02/01] CO2 dei cloud senza attese: gatherCandidates interrogava
+//     /status di ogni area cloud, una dopo l'altra, a ogni piano (su GCP
+//     circa 125 ms per richiesta, inclusi nel tempo di risposta). Ora si usa
+//     subito l'ultimo valore ricevuto e lo si aggiorna in background
+//     (energyless_cloud_co2.go). Fonte del dato e scelte non cambiano.
 package workflow
 
 import (
@@ -762,7 +767,7 @@ type EnergyLessPolicy struct {
 		failed         atomic.Uint64
 	}
 
-	// cloudCO2Mu/lastKnownCloudCO2/hasLastKnownCloudCO2: fallback per la
+	// cloudCO2: valori e fallback della
 	// query live della CO2Intensity del cloud (vedi gatherCandidates()).
 	// Confermato da Cecilia via mail (16/10) che il fallback "ingenuo" sulla
 	// CO2Intensity del nodo locale, copiato da discoverCloudCandidates() in
@@ -776,14 +781,13 @@ type EnergyLessPolicy struct {
 	// rilascia cacheMu prima di chiamare gatherCandidates()), quindi non c'è
 	// rischio di deadlock riusando lo stesso Mutex, ma un lock dedicato
 	// rende la relazione esplicita e a prova di futuri refactor.
-	cloudCO2Mu           sync.Mutex
-	lastKnownCloudCO2    float64
-	hasLastKnownCloudCO2 bool
-	// [punto 38] Più regioni cloud: ultima CO2 nota e target (load balancer o
-	// nodo) di ciascuna area cloud diversa da quella principale, con
-	// l'istante dell'ultima ricerca in etcd. Protetti da cloudCO2Mu.
-	lastKnownCloudCO2ByArea map[string]float64
-	cloudTargets            map[string]elCloudTarget
+	// [punto 42] I valori sono ora in cloudCO2, per area e con il loro lock.
+	cloudCO2   elCloudCO2
+	cloudCO2Mu sync.Mutex
+	// [punto 38] Più regioni cloud: target (load balancer o nodo) di ciascuna
+	// area cloud diversa da quella principale, con l'istante dell'ultima
+	// ricerca in etcd. Protetto da cloudCO2Mu.
+	cloudTargets map[string]elCloudTarget
 }
 
 // elCloudTarget è il nodo (load balancer o nodo semplice) che riceve gli
@@ -2861,27 +2865,18 @@ func (policy *EnergyLessPolicy) cloudCandidate(area string) (elCandidate, bool) 
 	if !ok {
 		return elCandidate{}, false
 	}
-	primary := area == config.GetString(config.REGISTRY_REMOTE_AREA, "")
-
-	cloudCO2 := 0.0
-	status, err := fetchCloudStatus(target)
-	policy.cloudCO2Mu.Lock()
-	if policy.lastKnownCloudCO2ByArea == nil {
-		policy.lastKnownCloudCO2ByArea = make(map[string]float64)
-	}
-	if err == nil && status != nil {
-		cloudCO2 = status.CO2Intensity
-		policy.lastKnownCloudCO2ByArea[area] = cloudCO2
-		if primary {
-			policy.lastKnownCloudCO2 = cloudCO2
-			policy.hasLastKnownCloudCO2 = true
+	// [punto 42] L'ultimo valore ricevuto si usa subito e si aggiorna in
+	// background: la pianificazione non aspetta la risposta dei cloud.
+	cloudCO2, known, err := policy.cloudCO2.get(area, func() (float64, error) {
+		status, err := fetchCloudStatus(target)
+		if err != nil {
+			return 0, err
 		}
-	} else if v, known := policy.lastKnownCloudCO2ByArea[area]; known {
-		cloudCO2 = v
-	} else {
-		cloudCO2 = node.LocalResources.CO2Intensity() // stand-in solo alla primissima query fallita
+		return status.CO2Intensity, nil
+	})
+	if !known {
+		cloudCO2 = node.LocalResources.CO2Intensity() // stand-in solo se l'area non ha mai risposto
 	}
-	policy.cloudCO2Mu.Unlock()
 	if err != nil {
 		log.Printf("energyless: query live CO2Intensity del cloud %s (%s) fallita: %v — uso %v come fallback", area, target.APIUrl(), err, cloudCO2)
 	}
@@ -3914,7 +3909,7 @@ func maxFloat(a, b float64) float64 {
 //     che quel fallback "silenzioso" non è una scelta di design validata,
 //     solo un aspetto mai sistemato in quel codice, lasciando la scelta a
 //     questa bozza. Si usa invece l'ULTIMO valore live ottenuto con
-//     successo dal cloud (policy.lastKnownCloudCO2, con policy.cloudCO2Mu a
+//     successo dal cloud (policy.cloudCO2, punto 42, prima policy.cloudCO2Mu a
 //     protezione), più accurato di un valore preso da un nodo diverso; il
 //     nodo locale resta come stand-in SOLO alla primissima query fallita,
 //     quando ancora non esiste nessun valore noto da riusare. Resta un
